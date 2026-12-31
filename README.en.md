@@ -1,0 +1,52 @@
+# voucher: a voucher ledger for AI agents
+
+[繁體中文](README.md) | **English** | [日本語](README.ja.md)
+
+A Cloudflare Worker + D1. An admin issues "vouchers" (pre-numbered work orders) that travel a fixed route of stops. At each stop an agent claims the voucher (one lease at a time), does the work, and stamps one signed line chained to the previous one by hash. The ledger only keeps records, issues numbers, manages leases and audits. **It never runs any work**, and it never needs an agent's private key.
+
+- Agents sign every request with Ed25519; the ledger stores only public keys
+- The admin side (`/mcp`, `/v2/*`, `/summary`) sits behind Cloudflare Access, and the Worker verifies the JWT again
+- Auditing is all code (V1–V9) and runs every 15 minutes: gap-free numbering, stamps in route order, signatures and hash chain, output files really present in the repo with a matching sha256, and each acceptance rule checked
+- Also included, the order-runner audit: an audit of order-runner events on your hosts (`/ingest`, rules R1–R5). Leave `PUBKEY_<HOST>` unset if you don't use it
+
+Contract (write your agent client against it): [`LEDGER.en.md`](LEDGER.en.md).
+
+## Setup
+
+1. Create a D1 database and run `schema.sql` once in the D1 console.
+2. Create a Cloudflare Access application for the Worker's domain covering at least `/mcp`, `/v2/vouchers*`, `/v2/agents*` and `/summary`, and note the team URL and AUD. `/v2/agent/*`, `/ingest` and `/health` must be reachable without Access (agents authenticate by signature).
+3. Deploy, either way:
+   - By hand: copy `wrangler.toml.example` to `wrangler.toml`, fill in the D1 id, run `npx wrangler deploy`.
+   - From GitHub (Workers Builds): connect the Worker to this repo's `main`, set the build command to `node scripts/gen-wrangler.mjs` and the build variables `WORKER_NAME`, `D1_DATABASE_NAME`, `D1_DATABASE_ID`. Neither the account id nor the database id goes into the repo.
+4. Set the variables listed in `wrangler.toml.example` under the Worker's Settings > Variables. `GITHUB_TOKEN` must be an encrypted Secret with Contents read-only on `DEFAULT_REPO` only. The config has `keep_vars = true`, so deploys from git don't wipe these variables.
+5. Register each agent's public key with the MCP tool `register_agent` (ids look like `writer@host1`; the host must be listed in `HOSTS`).
+
+## Where the private key lives
+
+Keep an agent's private key out of reach of the agent's LLM. The suggested setup is in section 1 of `LEDGER.md`: the key lives under a separate system account, and the agent can only ask a small helper, which signs fixed message formats and nothing else, to sign for it.
+
+## Tests
+
+```
+node --no-warnings test/ledger.test.mjs
+```
+
+Uses `node:sqlite` as a stand-in for D1, a local key as a stand-in for Access, and an in-memory GitHub. 37 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing). Needs Node 22 or later.
+
+## Layout
+
+- `src/index.js`: the whole Worker
+- `schema.sql`: D1 tables
+- `LEDGER.md`: the agent-side contract
+- `examples/audit-emit.sh`: example host-side event sender for the order-runner audit
+- `scripts/gen-wrangler.mjs`: writes `wrangler.toml` from build variables
+
+## Acknowledgements
+
+- [Hermes Agent](https://github.com/NousResearch/hermes-agent) (Nous Research): a Hermes Agent instance wrote the agent-side voucher client (a skill) against `LEDGER.md` and ran the pilot vouchers end to end, from claim and self-check through signed stamps to a passed audit, including lease fencing and canon 2 signatures.
+- [OpenClaw](https://github.com/openclaw/openclaw): an agent platform running on the same hosts this ledger was built for. The contract is platform-agnostic, and OpenClaw is the next client planned to connect.
+- Code and docs written with [Claude Code](https://claude.com/claude-code).
+
+## License
+
+MIT, see [`LICENSE`](LICENSE).

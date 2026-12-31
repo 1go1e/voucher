@@ -1,0 +1,288 @@
+// Local test of the voucher ledger (no network, no wrangler): node --no-warnings test/ledger.test.mjs
+// Fakes D1 with node:sqlite, Cloudflare Access with a local RSA key, GitHub contents with a map.
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
+import worker from '../src/index.js';
+
+const here = new URL('..', import.meta.url);
+const subtle = crypto.subtle;
+let clock = Date.parse('2026-12-31T03:00:00Z');
+const realNow = Date.now;
+Date.now = () => clock;
+const advance = (ms) => { clock += ms; };
+
+// ---------------- fake D1
+function makeD1() {
+  const db = new DatabaseSync(':memory:');
+  db.exec(readFileSync(new URL('schema.sql', here), 'utf8'));
+  const stmt = (sql, args = []) => ({
+    bind: (...a) => stmt(sql, a),
+    async first(col) { const r = db.prepare(sql).get(...args); return r ? (col ? r[col] : { ...r }) : null; },
+    async all() { return { results: db.prepare(sql).all(...args).map((r) => ({ ...r })), meta: {} }; },
+    async run() { const r = db.prepare(sql).run(...args); return { meta: { changes: Number(r.changes) } }; },
+    _exec() { const p = db.prepare(sql); if (/^\s*select/i.test(sql)) return { results: p.all(...args), meta: {} };
+      const r = p.run(...args); return { meta: { changes: Number(r.changes) } }; },
+  });
+  return {
+    raw: db,
+    prepare: (sql) => stmt(sql),
+    async batch(list) {
+      db.exec('BEGIN');
+      try { const out = list.map((s) => s._exec()); db.exec('COMMIT'); return out; }
+      catch (e) { db.exec('ROLLBACK'); throw e; }
+    },
+  };
+}
+
+// ---------------- fake Access + GitHub
+const ACCESS_TEAM = 'https://team.cloudflareaccess.com', ACCESS_AUD = 'aud-test', EMAIL = 'owner@example.com';
+const rsa = await subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['sign', 'verify']);
+const jwk = { ...(await subtle.exportKey('jwk', rsa.publicKey)), kid: 'k1', alg: 'RS256' };
+const b64u = (buf) => Buffer.from(buf).toString('base64url');
+async function accessJwt(email = EMAIL) {
+  const h = b64u(JSON.stringify({ alg: 'RS256', kid: 'k1' }));
+  const p = b64u(JSON.stringify({ aud: [ACCESS_AUD], iss: ACCESS_TEAM, email, exp: clock / 1000 + 600 }));
+  const sig = await subtle.sign('RSASSA-PKCS1-v1_5', rsa.privateKey, new TextEncoder().encode(`${h}.${p}`));
+  return `${h}.${p}.${b64u(sig)}`;
+}
+const repoFiles = new Map(); // `${path}@${ref||'HEAD'}` -> string
+let ghCalls = 0;
+globalThis.fetch = async (url, init) => {
+  url = String(url);
+  if (url === `${ACCESS_TEAM}/cdn-cgi/access/certs`) return new Response(JSON.stringify({ keys: [jwk] }));
+  const m = url.match(/^https:\/\/api\.github\.com\/repos\/example\/repo\/contents\/([^?]+)(?:\?ref=(.+))?$/);
+  if (m) {
+    ghCalls++;
+    assert.equal(init.headers.authorization, 'Bearer ghtest');
+    const key = `${decodeURIComponent(m[1])}@${m[2] ? decodeURIComponent(m[2]) : 'HEAD'}`;
+    return repoFiles.has(key) ? new Response(repoFiles.get(key)) : new Response('nf', { status: 404 });
+  }
+  throw new Error('unexpected fetch ' + url);
+};
+
+const env = { DB: makeD1(), ACCESS_TEAM, ACCESS_AUD, ALLOWED_EMAIL: EMAIL, PUBKEY_HOST1: '', PUBKEY_HOST2: '', HOSTS: 'host1,host2', DEFAULT_REPO: 'example/repo', TZ_OFFSET_MINUTES: '480' };
+const BASE = 'https://ledger.example.com';
+
+// ---------------- helpers
+async function claude(path, method = 'GET', body) {
+  const r = await worker.fetch(new Request(BASE + path, { method, headers: { 'Cf-Access-Jwt-Assertion': await accessJwt(), 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined }), env);
+  return [r.status, r.status === 202 ? null : await r.json()];
+}
+async function mcp(method, params, id = 1) {
+  return claude('/mcp', 'POST', { jsonrpc: '2.0', id, method, params });
+}
+async function tool(name, args) {
+  const [st, r] = await mcp('tools/call', { name, arguments: args });
+  assert.equal(st, 200);
+  if (r.result.isError) return { error: r.result.content[0].text };
+  return JSON.parse(r.result.content[0].text);
+}
+const keys = {};
+async function newAgent(id, role, kinds) {
+  const kp = await subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+  keys[id] = kp;
+  const pub = Buffer.from(await subtle.exportKey('raw', kp.publicKey)).toString('base64');
+  const r = await tool('register_agent', { id, pubkey: pub, role, kinds });
+  assert.equal(r.id, id);
+}
+const sign = async (id, msg) => Buffer.from(await subtle.sign({ name: 'Ed25519' }, keys[id].privateKey, new TextEncoder().encode(msg))).toString('base64');
+async function agent(id, op, input = {}, opts = {}) {
+  const body = JSON.stringify(input);
+  const ts = String(Math.floor(clock / 1000));
+  const sig = await sign(opts.signAs || id, `${id}\n${ts}\nPOST /v2/agent/${op}\n${body}`);
+  const r = await worker.fetch(new Request(`${BASE}/v2/agent/${op}`, { method: 'POST', headers: { 'X-Ledger-Agent': id, 'X-Ledger-TS': ts, 'X-Ledger-Sig': sig }, body }), env);
+  return [r.status, await r.json()];
+}
+const sha = async (t) => Buffer.from(await subtle.digest('SHA-256', typeof t === 'string' ? new TextEncoder().encode(t) : t)).toString('hex');
+// The agent side of a stamp: what the skill's helper script must do.
+// canonical stamp = JSON with sorted keys and no whitespace (what Python json.dumps(sort_keys=True, separators=(',',':')) gives)
+const canonJson = (o) => JSON.stringify(Object.fromEntries(Object.keys(o).sort().map((k) => [k, o[k]])));
+async function stamp(id, claim, { result = 'done', note = 'done', output = null, prevHash, lineNo, at, lease, omitCanon = false } = {}) {
+  const st = { no: claim.no, line: lineNo ?? claim.next_line, stop: claim.stop, agent: id, at: at || '2026-12-31T11:40:00+08:00', result,
+    output_path: output ? output.path : '-', output_commit: output ? output.commit : '-', output_sha256: output ? await sha(output.text) : '-',
+    prev_hash: prevHash ?? claim.prev_hash, note };
+  const note_sha256 = await sha(note);
+  const canonical = canonJson({ v: 'voucher-stamp-v2', no: st.no, line: st.line, stop: st.stop, agent: id, at: st.at, result: st.result,
+    output_path: st.output_path, output_commit: st.output_commit, output_sha256: st.output_sha256, prev_hash: st.prev_hash,
+    note_sha256, lease: lease ?? claim.lease });
+  return agent(id, 'stamp', { ...st, ...(omitCanon ? {} : { canon: 2 }), token: claim.token, sig: await sign(id, canonical) });
+}
+async function cron() { const p = []; await worker.scheduled({}, env, { waitUntil: (x) => p.push(x) }); await Promise.all(p); }
+const alerts = () => env.DB.raw.prepare('SELECT rule, order_id, message, resolved_ms FROM alerts ORDER BY rule').all();
+const openAlert = (rule, no) => alerts().find((a) => a.rule === rule && (!no || a.order_id === no) && a.resolved_ms === null);
+let pass = 0; const ok = (name) => { pass++; console.log('ok', pass, name); };
+
+// ================= tests
+{ const r = await worker.fetch(new Request(BASE + '/v2/vouchers'), env); assert.equal(r.status, 403); ok('Claude side needs Access'); }
+{ const r = await worker.fetch(new Request(BASE + '/mcp', { method: 'POST', body: '{}' }), env); assert.equal(r.status, 403); ok('MCP needs Access'); }
+{ const [st, r] = await mcp('initialize', { protocolVersion: '2025-06-18' }); assert.equal(st, 200); assert.equal(r.result.serverInfo.name, 'voucher');
+  const [s2] = await claude('/mcp', 'POST', { jsonrpc: '2.0', method: 'notifications/initialized' }); assert.equal(s2, 202);
+  const [, l] = await mcp('tools/list', {}); assert.ok(l.result.tools.find((t) => t.name === 'issue_voucher')); ok('MCP initialize / tools/list'); }
+
+await newAgent('writer@host1', 'agent', 'agent,note,system');
+await newAgent('reviewer@host2', 'agent', 'agent,review,note');
+await newAgent('executor@host1', 'executor', '');
+ok('register agents');
+
+// issue: two-stop route writer -> reviewer review
+const V = await tool('issue_voucher', { subject: 'Literature search -> review', body: 'Goal: find 300+ papers…\nLimits: read-only.',
+  route: [{ agent: 'writer@host1', kind: 'agent' }, { agent: 'reviewer@host2', kind: 'review' }],
+  accept: { 1: [{ type: 'exists' }, { type: 'min_count', pattern: '^- ', n: 2 }], 2: [{ type: 'contains', text: 'Review' }, { type: 'manual', text: 'reading quality' }] },
+  notify: true });
+assert.match(V.no, /^V-20261231-00001$/); ok('issue gives V-20261231-00001');
+{ const bad = await tool('issue_voucher', { subject: 'x', body: 'y', route: [{ agent: 'nobody' }] }); assert.ok(bad.error); ok('bad route refused'); }
+const others = await Promise.all([1, 2, 3].map((i) => tool('issue_voucher', { subject: `s${i}`, body: 'b', route: [{ agent: 'writer@host1' }], side_effects: i !== 3 ? true : false, retry: i === 3 ? 'safe' : 'never' })));
+assert.deepEqual(others.map((o) => o.no).sort(), ['V-20261231-00002', 'V-20261231-00003', 'V-20261231-00004']);
+{ const l = await tool('list_vouchers', {}); assert.equal(l.gap_free, true); assert.equal(l.issued_total, 4); ok('numbers gap-free under concurrent issue'); }
+
+{ const [st, ib] = await agent('writer@host1', 'inbox'); assert.equal(st, 200); assert.equal(ib.vouchers.length, 4); assert.equal(ib.vouchers[0].body, undefined);
+  const [, ib2] = await agent('reviewer@host2', 'inbox'); assert.equal(ib2.vouchers.length, 0); ok('inbox lists due vouchers without body'); }
+{ const [st] = await agent('writer@host1', 'inbox', {}, { signAs: 'reviewer@host2' }); assert.equal(st, 403); ok('wrong key refused'); }
+{ const [st] = await agent('reviewer@host2', 'claim', { no: V.no }); assert.equal(st, 409); ok('not your stop: no claim, no body'); }
+
+const [cs, C1] = await agent('writer@host1', 'claim', { no: V.no });
+assert.equal(cs, 200); assert.ok(C1.token && C1.body.includes('300') && C1.skeleton.includes(V.no)); ok('claim returns body, token, skeleton');
+{ const [st, r] = await agent('writer@host1', 'claim', { no: V.no }); assert.equal(st, 409); assert.equal(r.body, undefined); assert.ok(openAlert('V6', V.no)); ok('second claim refused + V6 alert'); }
+{ const [st] = await agent('writer@host1', 'heartbeat', { no: V.no, token: 'x' }); assert.equal(st, 409);
+  const [s2] = await agent('writer@host1', 'heartbeat', { no: V.no, token: C1.token, progress: 'found 120 papers' }); assert.equal(s2, 200); ok('heartbeat needs the token'); }
+
+// the agent writes the skeleton and its output to the repo
+let fileText = C1.skeleton;
+const out1 = { path: 'out/2026-12/20261231-1140_writer_metformin.md', commit: 'abc1234def', text: '# Report\n- a\n- b\n- c\n' };
+repoFiles.set(`${out1.path}@${out1.commit}`, out1.text);
+{ const [st, r] = await stamp('writer@host1', C1, { output: out1, prevHash: '0'.repeat(64) }); assert.equal(st, 409); assert.ok(r.expected); ok('wrong prev_hash refused'); }
+{ // bad signature: sign one thing, send another
+  const st0 = { no: C1.no, line: 1, stop: 1, agent: 'writer@host1', at: '2026-12-31T11:40:00+08:00', result: 'done', output_path: '-', output_commit: '-', output_sha256: '-', prev_hash: C1.prev_hash, note: 'a' };
+  const [st] = await agent('writer@host1', 'stamp', { ...st0, token: C1.token, sig: await sign('writer@host1', 'something else') });
+  assert.equal(st, 400); ok('bad stamp signature refused'); }
+const [s1st, S1] = await stamp('writer@host1', C1, { output: out1, note: '400 papers, 394 DOIs verified' });
+assert.equal(s1st, 200); assert.equal(S1.next_stop.agent, 'reviewer@host2'); fileText += S1.line_md + '\n';
+ok('stamp 1 accepted, voucher moves to reviewer');
+{ const [st] = await stamp('writer@host1', C1, { output: out1, prevHash: S1.line_hash, lineNo: 2 }); assert.equal(st, 409); assert.ok(openAlert('V6', V.no)); ok('stamping again with the previous lease refused'); }
+
+// reviewer reviews: reject once, writer redoes, reviewer passes
+let [, C2] = await agent('reviewer@host2', 'claim', { no: V.no });
+assert.equal(C2.stop, 2); assert.equal(C2.skeleton, null);
+{ const [st, R] = await stamp('reviewer@host2', C2, { result: 'rejected', note: 'three DOIs wrong, sent back' }); assert.equal(st, 200); assert.equal(R.next_stop.agent, 'writer@host1'); fileText += R.line_md + '\n'; ok('review stop can reject back to stop 1'); }
+{ const [, C1b] = await agent('writer@host1', 'claim', { no: V.no });
+  const out1b = { ...out1, commit: 'abc9999def', text: '# Report v2\n- a\n- b\n- c\n- d\n' }; repoFiles.set(`${out1b.path}@${out1b.commit}`, out1b.text);
+  const [st, R] = await stamp('writer@host1', C1b, { output: out1b, note: 'fixed three' }); assert.equal(st, 200); fileText += R.line_md + '\n'; ok('redo after rejection'); }
+[, C2] = await agent('reviewer@host2', 'claim', { no: V.no });
+const out2 = { path: 'out/2026-12/20261231-1300_reviewer_check.md', commit: 'fff0001aaa', text: '# Review\nall 157 PMIDs correct\n' };
+repoFiles.set(`${out2.path}@${out2.commit}`, out2.text);
+{ const [st, R] = await stamp('reviewer@host2', C2, { output: out2, note: 'review passed' }); assert.equal(st, 200); assert.equal(R.state, 'returned'); fileText += R.line_md + '\n'; ok('last stop -> returned'); }
+
+// audit without token: pending, no close
+await cron();
+assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(V.no).state, 'returned');
+assert.ok(openAlert('V5', V.no)); ok('no GitHub token: audit waits (V5)');
+
+// with token, but voucher file not in the repo yet
+env.GITHUB_TOKEN = 'ghtest';
+await cron();
+assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(V.no).state, 'audit_failed');
+assert.ok(openAlert('V4', V.no)); ok('voucher file missing -> audit_failed (V4)');
+
+// file pushed correctly -> closes, V0 notify, V4/V5 resolve
+repoFiles.set(`vouchers/2026-12/${V.no}.md@HEAD`, fileText);
+advance(15 * 60 * 1000);
+await cron();
+{ const v = env.DB.raw.prepare('SELECT state, audit FROM vouchers WHERE no=?').get(V.no); assert.equal(v.state, 'closed');
+  assert.ok(JSON.parse(v.audit).notes.some((n) => n.includes('reading quality')));
+  assert.ok(openAlert('V0', V.no)); assert.ok(!openAlert('V4', V.no)); assert.ok(!openAlert('V5', V.no)); ok('audit passes -> closed, notify, earlier alerts resolved'); }
+
+// tamper tests on a fresh one-stop voucher
+async function oneStop(subject, accept) {
+  const t = await tool('issue_voucher', { subject, body: 'do one thing', route: [{ agent: 'writer@host1' }], accept });
+  const [, c] = await agent('writer@host1', 'claim', { no: t.no });
+  return { t, c };
+}
+{ const { t, c } = await oneStop('tamper row', { 1: [{ type: 'exists' }] });
+  const o = { path: 'out/x.md', commit: '1111111aaa', text: 'hello' }; repoFiles.set(`${o.path}@${o.commit}`, o.text);
+  const [, R] = await stamp('writer@host1', c, { output: o });
+  repoFiles.set(`vouchers/2026-12/${t.no}.md@HEAD`, c.skeleton + R.line_md.replace('done', 'finished') + '\n');
+  await cron();
+  const a = JSON.parse(env.DB.raw.prepare('SELECT audit FROM vouchers WHERE no=?').get(t.no).audit);
+  assert.ok(a.problems.some((p) => p.startsWith('V5'))); ok('edited stamp row in the file -> V5'); }
+{ const { t, c } = await oneStop('tamper output', { 1: [{ type: 'exists' }] });
+  const o = { path: 'out/y.md', commit: '2222222aaa', text: 'real' };
+  const [, R] = await stamp('writer@host1', c, { output: o });
+  repoFiles.set(`${o.path}@${o.commit}`, 'something else');
+  repoFiles.set(`vouchers/2026-12/${t.no}.md@HEAD`, c.skeleton + R.line_md + '\n');
+  await cron();
+  const a = JSON.parse(env.DB.raw.prepare('SELECT audit FROM vouchers WHERE no=?').get(t.no).audit);
+  assert.ok(a.problems.some((p) => p.includes('sha256 mismatch'))); ok('output changed after stamp -> V4'); }
+{ const { t, c } = await oneStop('accept fails', { 1: [{ type: 'min_bytes', n: 1000 }, { type: 'contains', text: 'DOI' }] });
+  const o = { path: 'out/z.md', commit: '3333333aaa', text: 'short' }; repoFiles.set(`${o.path}@${o.commit}`, o.text);
+  const [, R] = await stamp('writer@host1', c, { output: o });
+  repoFiles.set(`vouchers/2026-12/${t.no}.md@HEAD`, c.skeleton + R.line_md + '\n');
+  await cron();
+  const a = JSON.parse(env.DB.raw.prepare('SELECT audit FROM vouchers WHERE no=?').get(t.no).audit);
+  assert.equal(a.problems.filter((p) => p.includes('acceptance')).length, 2); ok('accept rules checked by code'); }
+{ const { t, c } = await oneStop('header edited', {});
+  const [, R] = await stamp('writer@host1', c, {});
+  repoFiles.set(`vouchers/2026-12/${t.no}.md@HEAD`, c.skeleton.replace('do one thing', 'do two things') + R.line_md + '\n');
+  await cron();
+  const a = JSON.parse(env.DB.raw.prepare('SELECT audit FROM vouchers WHERE no=?').get(t.no).audit);
+  assert.ok(a.problems.some((p) => p.includes('header or body was edited'))); ok('voucher body edited in the file -> V3'); }
+
+// leases: V-00002 (side effects) goes stale; V-00004 (safe) reopens
+{ const [, a] = await agent('writer@host1', 'claim', { no: 'V-20261231-00002' });
+  const [, b] = await agent('writer@host1', 'claim', { no: 'V-20261231-00004' });
+  advance(25 * 60 * 1000); await cron();
+  assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get('V-20261231-00002').state, 'stale');
+  assert.ok(openAlert('V9', 'V-20261231-00002'));
+  const v4 = env.DB.raw.prepare('SELECT state, lease_token FROM vouchers WHERE no=?').get('V-20261231-00004'); assert.equal(v4.state, 'open'); assert.equal(v4.lease_token, null);
+  ok('expired lease: side effects -> stale + V9; safe -> reopened');
+  // the stale holder may still finish with its own token
+  const [st] = await stamp('writer@host1', a, { at: '2026-12-31T11:30:00+08:00' }); assert.equal(st, 200);
+  // the safe one's old holder may not (someone else could have it now)
+  const [st2] = await stamp('writer@host1', b, {}); assert.equal(st2, 409); ok('stale holder can finish; reopened lease token is dead'); }
+{ advance(30 * 60 * 1000); await cron(); assert.ok(openAlert('V8', 'V-20261231-00003')); ok('unclaimed 45 min -> V8'); }
+
+// fencing (v2.1): a dead lease on a safe voucher cannot stamp even before the cron runs, and a new claim takes over
+{ const f = await tool('issue_voucher', { subject: 'fencing', body: 'read-only', route: [{ agent: 'writer@host1', kind: 'agent' }], side_effects: false, retry: 'safe' });
+  const [st1, a] = await agent('writer@host1', 'claim', { no: f.no }); assert.equal(st1, 200); assert.equal(a.lease, 1);
+  advance(21 * 60 * 1000);
+  const [hb] = await agent('writer@host1', 'heartbeat', { no: f.no, token: a.token, progress: 'x' }); assert.equal(hb, 409);
+  const [sx] = await stamp('writer@host1', a, {}); assert.equal(sx, 409);
+  const [st2, b] = await agent('writer@host1', 'claim', { no: f.no }); assert.equal(st2, 200); assert.equal(b.lease, 2); assert.notEqual(b.token, a.token);
+  const [sy] = await stamp('writer@host1', a, {}); assert.equal(sy, 409);
+  const [sz] = await stamp('writer@host1', b, { lease: 1 }); assert.equal(sz, 400);
+  const [snc] = await stamp('writer@host1', b, { omitCanon: true }); assert.equal(snc, 400);
+  const [sok, R] = await stamp('writer@host1', b, {}); assert.equal(sok, 200); assert.equal(R.lease, 2);
+  ok('fencing: dead lease refused before cron, takeover gets lease 2, old token and stamps without canon 2 refused, stamp bound to lease'); }
+
+// executor gate on a system stop
+{ const t = await tool('issue_voucher', { subject: 'change a timer', body: 'move a timer to :17', route: [{ agent: 'writer@host1', kind: 'system' }] });
+  const [, c] = await agent('writer@host1', 'claim', { no: t.no });
+  let [st, r] = await agent('executor@host1', 'verify', { no: t.no, token: c.token }); assert.equal(st, 200); assert.equal(r.valid, true);
+  [st, r] = await agent('executor@host1', 'verify', { no: t.no, token: 'nope' }); assert.equal(r.valid, false);
+  [st] = await agent('executor@host1', 'claim', { no: t.no }); assert.ok(st === 403 || st === 409);
+  await stamp('writer@host1', c, {});
+  [st, r] = await agent('executor@host1', 'verify', { no: t.no, token: c.token }); assert.equal(r.valid, false);
+  [st, r] = await agent('writer@host1', 'verify', { no: t.no, token: c.token }); assert.equal(st, 403);
+  ok('executor runs only while the system lease is live'); }
+
+// child vouchers
+{ const t = await tool('issue_voucher', { subject: 'parent voucher', body: 'm', route: [{ agent: 'writer@host1' }] });
+  const [, c] = await agent('writer@host1', 'claim', { no: t.no });
+  let [st, k] = await agent('writer@host1', 'issue', { parent_no: t.no, token: c.token, subject: 'child', body: 'k', route: [{ agent: 'reviewer@host2', kind: 'system' }] });
+  assert.equal(st, 403);
+  [st, k] = await agent('writer@host1', 'issue', { parent_no: t.no, token: c.token, subject: 'child', body: 'k', route: [{ agent: 'reviewer@host2', kind: 'agent' }] });
+  assert.equal(st, 200);
+  [st] = await stamp('writer@host1', c, {}); assert.equal(st, 409);
+  await tool('void_voucher', { no: k.no, reason: 'test' });
+  [st] = await stamp('writer@host1', c, {}); assert.equal(st, 200);
+  ok('child vouchers: no system stops; parent waits for children'); }
+
+// disabled agent, old endpoints untouched
+{ await tool('set_agent_enabled', { id: 'reviewer@host2', enabled: false }); const [st] = await agent('reviewer@host2', 'inbox'); assert.equal(st, 403); ok('disabled agent refused'); }
+{ const r = await worker.fetch(new Request(BASE + '/health'), env); assert.equal(r.status, 200);
+  const r2 = await worker.fetch(new Request(BASE + '/ingest', { method: 'POST', body: '{}' }), env); assert.equal(r2.status, 403); ok('/health and /ingest respond'); }
+{ const l = await tool('list_vouchers', {}); assert.equal(l.gap_free, true); ok(`numbering still gap-free (${l.issued_total} issued)`); }
+{ const s = await tool('voucher_status', { no: V.no }); assert.equal(s.stamps.length, 4); assert.equal(s.state, 'closed'); ok('voucher_status shows the whole route'); }
+
+console.log(`\nall ${pass} checks passed; GitHub calls: ${ghCalls}`);
+Date.now = realNow;

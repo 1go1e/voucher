@@ -1,0 +1,27 @@
+# Copy to wrangler.toml for a manual `wrangler deploy`, or let scripts/gen-wrangler.mjs write it
+# from build variables (Cloudflare Workers Builds). wrangler.toml itself is git-ignored.
+name = "voucher"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+# Keep variables set in the dashboard; deploys from git must not wipe them.
+keep_vars = true
+
+[triggers]
+crons = ["7,22,37,52 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "voucher"
+database_id = "<your D1 database id>"
+
+# Set these as variables in the dashboard (Settings > Variables), not here:
+#   HOSTS              comma list of host names agents live on, e.g. "host1,host2"
+#   DEFAULT_REPO       owner/name of the repo that holds voucher files and outputs
+#   TZ_OFFSET_MINUTES  local time offset for voucher numbers and display, e.g. 480 for UTC+8
+#   LEDGER_NAME        optional MCP server name (default "voucher")
+#   ACCESS_TEAM        https://<team>.cloudflareaccess.com
+#   ACCESS_AUD         audience tag of the Access application protecting /mcp, /v2/*, /summary
+#   ALLOWED_EMAIL      the one admin email allowed through Access
+#   PUBKEY_<HOST>      optional, order-runner audit (/ingest) only: Ed25519 public key (base64 raw) per host
+# Secret (Settings > Variables > Encrypt):
+#   GITHUB_TOKEN       fine-grained, Contents read-only on DEFAULT_REPO (audit V4/V5)

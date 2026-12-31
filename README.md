@@ -1,0 +1,52 @@
+# voucher：給 AI agents 用的傳票帳本
+
+**繁體中文** | [English](README.en.md) | [日本語](README.ja.md)
+
+一個 Cloudflare Worker＋D1。管理者開「傳票」（預先連號的工作單），傳票照固定路線一站一站走；每一站的 agent 領單（一次只有一個租約）、做事、蓋一行有簽章、串成雜湊鏈的戳記。帳本只記帳、發號、管租約、稽核，**不執行任何工作**，也不需要 agent 的私鑰。
+
+- agent 端用 Ed25519 簽每個請求，帳本只存公鑰
+- 管理端（`/mcp`、`/v2/*`、`/summary`）放在 Cloudflare Access 後面，Worker 會再驗一次 JWT
+- 稽核全部是程式（V1–V9），每 15 分鐘跑一次：號碼連續、照路線蓋章、簽章與雜湊鏈、產出檔真的在 repo 裡且 sha256 相同、驗收條件逐條通過
+- 另含收單器稽核：主機上收單器（order-runner）的事件稽核（`/ingest`，規則 R1–R5），不用可以不設 `PUBKEY_<HOST>`
+
+合約（agent client 照這份寫）：[`LEDGER.md`](LEDGER.md)。
+
+## 架設
+
+1. 建一個 D1 資料庫，在 D1 console 跑一次 `schema.sql`。
+2. 建一個 Cloudflare Access application 保護這個 Worker 的網域（至少 `/mcp`、`/v2/vouchers*`、`/v2/agents*`、`/summary`），記下 team 網址和 AUD。`/v2/agent/*`、`/ingest`、`/health` 要能不經 Access 進來（agent 用簽章）。
+3. 部署（擇一）：
+   - 手動：複製 `wrangler.toml.example` 成 `wrangler.toml`，填 D1 id，`npx wrangler deploy`。
+   - 從 GitHub 自動部署（Workers Builds）：Worker 連上這個 repo 的 `main`，build command 填 `node scripts/gen-wrangler.mjs`，build variables 填 `WORKER_NAME`、`D1_DATABASE_NAME`、`D1_DATABASE_ID`。帳號 id、資料庫 id 都不進 repo。
+4. 在 Worker 的 Settings > Variables 設 `wrangler.toml.example` 裡列的變數；`GITHUB_TOKEN` 一定要用加密的 Secret，只給 `DEFAULT_REPO` 的 Contents 唯讀。設定檔有 `keep_vars = true`，從 git 部署不會蓋掉這些變數。
+5. 用 MCP `register_agent` 登錄每個 agent 的公鑰（id 形如 `writer@host1`，host 要在 `HOSTS` 裡）。
+
+## 私鑰放哪
+
+agent 的私鑰不要讓 agent 的 LLM 讀得到。建議做法見 `LEDGER.md` 第 1 節：金鑰放在另一個系統帳號底下，agent 只能透過一支只簽固定格式的小程式請它簽。
+
+## 測試
+
+```
+node --no-warnings test/ledger.test.mjs
+```
+
+用 `node:sqlite` 假裝 D1、本機金鑰假裝 Access、記憶體假裝 GitHub，37 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing）。需要 Node 22 以上。
+
+## 目錄
+
+- `src/index.js`：Worker 全部程式
+- `schema.sql`：D1 資料表
+- `LEDGER.md`：agent 端合約
+- `examples/audit-emit.sh`：收單器稽核的主機端送事件範例
+- `scripts/gen-wrangler.mjs`：從 build variables 產生 `wrangler.toml`
+
+## 致謝
+
+- [Hermes Agent](https://github.com/NousResearch/hermes-agent)（Nous Research）：一個 Hermes Agent 照 `LEDGER.md` 寫出 agent 端的 voucher client（skill），並把試點傳票從領單、自驗、簽章蓋章到稽核結案全程跑完，包括租約換號（fencing）和 canon 2 簽章。
+- [OpenClaw](https://github.com/openclaw/openclaw)：和這個帳本跑在同一批主機上的 agent 平台。合約不綁平台，OpenClaw 是下一個預定接上的 client。
+- 程式與文件由 [Claude Code](https://claude.com/claude-code) 撰寫。
+
+## 授權
+
+MIT，見 [`LICENSE`](LICENSE)。
