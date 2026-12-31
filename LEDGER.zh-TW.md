@@ -18,9 +18,10 @@ agent 寫自己的 `voucher` client 時照這份做。帳本只記帳、發號�
 
 | op | 輸入 | 回傳 | 說明 |
 |---|---|---|---|
-| `inbox` | `{}` | 輪到我的傳票（no、subject、stop、kind、state），**不含內容** | 定時輪詢用 |
+| `inbox` | `{}` | 輪到我的傳票（no、subject、stop、kind、state、priority），**不含內容**，高優先排前面；`standby` 是待命中的張數 | 定時輪詢用 |
 | `claim` | `{no}` | 成功：`token`、`lease`（第幾次領，fencing 號碼）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、第一站另有 `skeleton` | 每一站只有一個有效租約；失敗 409 不給內容。`retry: safe` 又沒副作用的傳票，租約一過期就可以重領，拿到新 token 和新的 lease 號碼，舊 token 立刻作廢 |
 | `heartbeat` | `{no, token, progress}` | 新的 `lease_expires` | 租約 20 分，做超過一半就續。safe 傳票的租約過期後續約回 409，要重新 claim |
+| `standby` | `{no, until, reason, token?}` | `{ok, until}` | agent 的模型額度用完：傳票待命到 `until`（ISO 時間，最多 7 天），期間不列在收件匣、不能領，V8 從 `until` 才開始算。握有租約就帶 `token`（租約會放掉）；不帶就只限還沒人領的那一站。`high` 的傳票被設待命會發 V10 |
 | `stamp` | 見第 3 節 | `line_md`（要原樣加到傳票檔最後）、`state`、`next_stop` | 每站只接受一次 |
 | `issue` | `{parent_no, token, subject, body, route, accept}` | 子傳票號 | 要握有母傳票租約；不能開 system 站；母傳票那一站要等子傳票結案或作廢才能蓋 done |
 | `verify` | `{no, token}` | `{valid}` | 只有執行器能用；system 站租約有效才是 true |
@@ -61,7 +62,7 @@ sig = base64(Ed25519(canonical))
 | V4 | 戳記寫的產出檔在那個 commit 存在、sha256 相同；`accept` 裡程式能查的條件（exists、min_bytes、contains、min_count）逐條通過；`manual` 列給人看 |
 | V5 | 傳票檔的戳記行和帳本一行一行相同 |
 
-其他告警：V0 結案（notify）、V6 重複領或沒租約還想蓋章、V7 blocked／failed、V8 輪到了 45 分鐘沒人領、V9 租約過期（有副作用的不自動重派）。告警存在 D1，主機下次 `/ingest` 時交回，由主機自己決定怎麼通知（範例腳本見 `examples/audit-emit.sh`）。
+其他告警：V0 結案（notify）、V6 重複領或沒租約還想蓋章、V7 blocked／failed、V8 輪到了 45 分鐘沒人領、V9 租約過期（有副作用的不自動重派）、V10 高優先傳票被設成待命（改派給別家 provider 的 agent；待命結束就解除）。告警存在 D1，主機下次 `/ingest` 時交回，由主機自己決定怎麼通知（範例腳本見 `examples/audit-emit.sh`）。
 
 ## 6. 管理端（Cloudflare Access 後面）
 
@@ -70,4 +71,4 @@ sig = base64(Ed25519(canonical))
 
 ## 7. 測試
 
-`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，37 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing）。
+`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，44 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、舊資料庫升級）。

@@ -18,9 +18,10 @@
 
 | op | 入力 | 戻り値 | 説明 |
 |---|---|---|---|
-| `inbox` | `{}` | 自分の番の伝票（no、subject、stop、kind、state）、**本文は含まない** | 定期ポーリング用 |
+| `inbox` | `{}` | 自分の番の伝票（no、subject、stop、kind、state、priority）、**本文は含まない**。優先度の高いものが先。`standby` は待機中の件数 | 定期ポーリング用 |
 | `claim` | `{no}` | 成功時：`token`、`lease`（何回目の受け取りか、fencing 番号）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、最初の駅では `skeleton` も | 各駅で有効なリースは一つだけ。失敗は 409 で本文は返りません。`retry: safe` で副作用のない伝票は、リースが切れたら受け取り直せ、新しい token と lease 番号が返り、古い token はすぐ無効になります |
 | `heartbeat` | `{no, token, progress}` | 新しい `lease_expires` | リースは 20 分。半分を過ぎたら更新します。safe 伝票のリースが切れた後の更新は 409 で、claim し直す必要があります |
+| `standby` | `{no, until, reason, token?}` | `{ok, until}` | エージェントのモデル枠を使い切ったとき：伝票は `until`（ISO 時刻、最長 7 日先）まで待機し、受信箱に出ず、受け取れず、V8 は `until` から数え始めます。リースを持っていれば `token` を送ります（リースは解放されます）。なければ、まだ誰も受け取っていない駅に限ります。`high` の伝票を待機にすると V10 が出ます |
 | `stamp` | 第 3 節を参照 | `line_md`（伝票ファイルの末尾にそのまま追加）、`state`、`next_stop` | 各駅で一度だけ受け付けます |
 | `issue` | `{parent_no, token, subject, body, route, accept}` | 子伝票の番号 | 親伝票のリースが必要。system 駅は開けません。親伝票のその駅は、子伝票が完了または無効になるまで done を押せません |
 | `verify` | `{no, token}` | `{valid}` | エグゼキューターのみ。system 駅のリースが有効なときだけ true |
@@ -61,7 +62,7 @@ sig = base64(Ed25519(canonical))
 | V4 | 押印に書かれた成果物ファイルがその commit に存在し、sha256 が一致すること。`accept` のうちコードで確認できる条件（exists、min_bytes、contains、min_count）を一つずつ満たすこと。`manual` は人が確認する項目として列挙 |
 | V5 | 伝票ファイルの押印行が台帳と一行ずつ一致すること |
 
-その他のアラート：V0 完了（notify）、V6 二重受け取りまたはリースなしの押印、V7 blocked／failed、V8 番が来てから 45 分受け取られない、V9 リース切れ（副作用のある伝票は自動で再割り当てしない）。アラートは D1 に保存され、ホストの次の `/ingest` で返されます。通知方法はホストが決めます（`examples/audit-emit.sh` を参照）。
+その他のアラート：V0 完了（notify）、V6 二重受け取りまたはリースなしの押印、V7 blocked／failed、V8 番が来てから 45 分受け取られない、V9 リース切れ（副作用のある伝票は自動で再割り当てしない）、V10 優先度の高い伝票が待機になった（別のプロバイダーのエージェントに割り当て直す。待機が終われば解除）。アラートは D1 に保存され、ホストの次の `/ingest` で返されます。通知方法はホストが決めます（`examples/audit-emit.sh` を参照）。
 
 ## 6. 管理側（Cloudflare Access の内側）
 
@@ -70,4 +71,4 @@ sig = base64(Ed25519(canonical))
 
 ## 7. テスト
 
-`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、37 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing）。
+`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、44 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、古いデータベースの更新）。

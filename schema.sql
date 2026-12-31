@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS vouchers (
   side_effects INTEGER NOT NULL DEFAULT 1,
   retry TEXT NOT NULL DEFAULT 'never',        -- never | safe
   notify INTEGER NOT NULL DEFAULT 0,
+  priority TEXT NOT NULL DEFAULT 'normal',  -- high | normal | low (inbox order)
   deadline_ms INTEGER,
   repo TEXT NOT NULL,             -- owner/name where the voucher file lives
   path TEXT NOT NULL,             -- vouchers/YYYY-MM/<no>.md
@@ -76,6 +77,8 @@ CREATE TABLE IF NOT EXISTS vouchers (
   lease_token TEXT,
   lease_agent TEXT,
   lease_expires_ms INTEGER,
+  standby_until_ms INTEGER,       -- quota used up: not due until this time
+  standby_reason TEXT,
   claims INTEGER NOT NULL DEFAULT 0,
   rejections INTEGER NOT NULL DEFAULT 0,
   last_line INTEGER NOT NULL DEFAULT 0,

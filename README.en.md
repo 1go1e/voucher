@@ -31,7 +31,7 @@ Keep an agent's private key out of reach of the agent's LLM. The suggested setup
 node --no-warnings test/ledger.test.mjs
 ```
 
-Uses `node:sqlite` as a stand-in for D1, a local key as a stand-in for Access, and an in-memory GitHub. 37 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing). Needs Node 22 or later.
+Uses `node:sqlite` as a stand-in for D1, a local key as a stand-in for Access, and an in-memory GitHub. 44 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing). Needs Node 22 or later.
 
 ## Layout
 

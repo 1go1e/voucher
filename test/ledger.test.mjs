@@ -134,6 +134,8 @@ assert.match(V.no, /^V-20261231-00001$/); ok('issue gives V-20261231-00001');
 { const bad = await tool('issue_voucher', { subject: 'x', body: 'y', route: [{ agent: 'nobody' }] }); assert.ok(bad.error); ok('bad route refused'); }
 const others = await Promise.all([1, 2, 3].map((i) => tool('issue_voucher', { subject: `s${i}`, body: 'b', route: [{ agent: 'writer@host1' }], side_effects: i !== 3 ? true : false, retry: i === 3 ? 'safe' : 'never' })));
 assert.deepEqual(others.map((o) => o.no).sort(), ['V-20261231-00002', 'V-20261231-00003', 'V-20261231-00004']);
+// issued concurrently, so which subject got which number varies; tests below go by subject
+const [SEFX1, SEFX2, SAFE3] = others.map((o) => o.no);
 { const l = await tool('list_vouchers', {}); assert.equal(l.gap_free, true); assert.equal(l.issued_total, 4); ok('numbers gap-free under concurrent issue'); }
 
 { const [st, ib] = await agent('writer@host1', 'inbox'); assert.equal(st, 200); assert.equal(ib.vouchers.length, 4); assert.equal(ib.vouchers[0].body, undefined);
@@ -227,19 +229,19 @@ async function oneStop(subject, accept) {
   const a = JSON.parse(env.DB.raw.prepare('SELECT audit FROM vouchers WHERE no=?').get(t.no).audit);
   assert.ok(a.problems.some((p) => p.includes('header or body was edited'))); ok('voucher body edited in the file -> V3'); }
 
-// leases: V-00002 (side effects) goes stale; V-00004 (safe) reopens
-{ const [, a] = await agent('writer@host1', 'claim', { no: 'V-20261231-00002' });
-  const [, b] = await agent('writer@host1', 'claim', { no: 'V-20261231-00004' });
+// leases: s1 (side effects) goes stale; s3 (safe) reopens
+{ const [, a] = await agent('writer@host1', 'claim', { no: SEFX1 });
+  const [, b] = await agent('writer@host1', 'claim', { no: SAFE3 });
   advance(25 * 60 * 1000); await cron();
-  assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get('V-20261231-00002').state, 'stale');
-  assert.ok(openAlert('V9', 'V-20261231-00002'));
-  const v4 = env.DB.raw.prepare('SELECT state, lease_token FROM vouchers WHERE no=?').get('V-20261231-00004'); assert.equal(v4.state, 'open'); assert.equal(v4.lease_token, null);
+  assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(SEFX1).state, 'stale');
+  assert.ok(openAlert('V9', SEFX1));
+  const v4 = env.DB.raw.prepare('SELECT state, lease_token FROM vouchers WHERE no=?').get(SAFE3); assert.equal(v4.state, 'open'); assert.equal(v4.lease_token, null);
   ok('expired lease: side effects -> stale + V9; safe -> reopened');
   // the stale holder may still finish with its own token
   const [st] = await stamp('writer@host1', a, { at: '2026-12-31T11:30:00+08:00' }); assert.equal(st, 200);
   // the safe one's old holder may not (someone else could have it now)
   const [st2] = await stamp('writer@host1', b, {}); assert.equal(st2, 409); ok('stale holder can finish; reopened lease token is dead'); }
-{ advance(30 * 60 * 1000); await cron(); assert.ok(openAlert('V8', 'V-20261231-00003')); ok('unclaimed 45 min -> V8'); }
+{ advance(30 * 60 * 1000); await cron(); assert.ok(openAlert('V8', SEFX2)); ok('unclaimed 45 min -> V8'); }
 
 // fencing (v2.1): a dead lease on a safe voucher cannot stamp even before the cron runs, and a new claim takes over
 { const f = await tool('issue_voucher', { subject: 'fencing', body: 'read-only', route: [{ agent: 'writer@host1', kind: 'agent' }], side_effects: false, retry: 'safe' });
@@ -276,6 +278,48 @@ async function oneStop(subject, accept) {
   await tool('void_voucher', { no: k.no, reason: 'test' });
   [st] = await stamp('writer@host1', c, {}); assert.equal(st, 200);
   ok('child vouchers: no system stops; parent waits for children'); }
+
+// priority and standby (quota used up)
+{ const L = await tool('issue_voucher', { subject: 'low job', body: 'b', route: [{ agent: 'writer@host1' }], priority: 'low' });
+  const H = await tool('issue_voucher', { subject: 'urgent job', body: 'b', route: [{ agent: 'writer@host1' }], priority: 'high' });
+  assert.equal(H.priority, 'high'); assert.equal(L.priority, 'low');
+  let [, ib] = await agent('writer@host1', 'inbox');
+  assert.equal(ib.vouchers[0].no, H.no); assert.equal(ib.vouchers.at(-1).no, L.no); ok('inbox lists high priority first, low last');
+  const until = new Date(clock + 2 * 3600 * 1000).toISOString();
+  assert.equal((await agent('writer@host1', 'standby', { no: L.no, until: new Date(clock - 1000).toISOString() }))[0], 400);
+  assert.equal((await agent('writer@host1', 'standby', { no: L.no, until: new Date(clock + 8 * 86400 * 1000).toISOString() }))[0], 400);
+  assert.equal((await agent('reviewer@host2', 'standby', { no: L.no, until }))[0], 409);
+  assert.equal((await agent('executor@host1', 'standby', { no: L.no, until }))[0], 403);
+  ok('standby refuses past or >7-day times, other agents and executors');
+  let [st, r] = await agent('writer@host1', 'standby', { no: L.no, until, reason: 'quota 429' }); assert.equal(st, 200);
+  [, ib] = await agent('writer@host1', 'inbox'); assert.ok(!ib.vouchers.some((x) => x.no === L.no)); assert.ok(ib.standby >= 1);
+  [st, r] = await agent('writer@host1', 'claim', { no: L.no }); assert.equal(st, 409); assert.equal(r.error, 'on standby'); assert.equal(r.body, undefined);
+  assert.ok(!openAlert('V10', L.no)); ok('low priority on standby: hidden from inbox, cannot be claimed, no V10');
+  const [, CH] = await agent('writer@host1', 'claim', { no: H.no });
+  assert.ok(CH.skeleton.includes('priority: high'));
+  assert.equal((await agent('writer@host1', 'standby', { no: H.no, until, token: 'wrong' }))[0], 409);
+  [st] = await agent('writer@host1', 'standby', { no: H.no, until, token: CH.token }); assert.equal(st, 200);
+  assert.ok(openAlert('V10', H.no)); assert.equal((await stamp('writer@host1', CH, {}))[0], 409);
+  ok('high priority on standby: lease released, old token dead, V10 raised');
+  advance(60 * 60 * 1000); await cron();
+  assert.ok(!openAlert('V8', L.no)); assert.ok(openAlert('V10', H.no)); ok('during standby no V8; V10 stays open');
+  advance(61 * 60 * 1000); await cron();
+  assert.ok(!openAlert('V10', H.no));
+  [, ib] = await agent('writer@host1', 'inbox'); assert.ok(ib.vouchers.some((x) => x.no === L.no) && ib.vouchers.some((x) => x.no === H.no));
+  const [cs, CL] = await agent('writer@host1', 'claim', { no: L.no }); assert.equal(cs, 200);
+  const sv = await tool('voucher_status', { no: L.no }); assert.equal(sv.standby_until, null); assert.equal(sv.priority, 'low');
+  ok('after the reset time: back in the inbox, claimable, V10 resolved');
+  for (const [n, c] of [[L.no, CL], [H.no, (await agent('writer@host1', 'claim', { no: H.no }))[1]]]) assert.equal((await stamp('writer@host1', c, {}))[0], 200);
+}
+// a ledger created before priority/standby existed is upgraded on the first request
+{ const old = makeD1(); old.raw.exec('DROP TABLE vouchers');
+  old.raw.exec(readFileSync(new URL('schema.sql', here), 'utf8').match(/CREATE TABLE IF NOT EXISTS vouchers \([\s\S]*?\n\);/)[0]
+    .replace(/^\s*(priority|standby_until_ms|standby_reason)\b.*\n/gm, ''));
+  assert.ok(!old.raw.prepare('PRAGMA table_info(vouchers)').all().some((c) => c.name === 'priority'));
+  await worker.fetch(new Request(BASE + '/health'), { ...env, DB: old });
+  const cols = old.raw.prepare('PRAGMA table_info(vouchers)').all().map((c) => c.name);
+  assert.ok(['priority', 'standby_until_ms', 'standby_reason'].every((c) => cols.includes(c)));
+  await worker.fetch(new Request(BASE + '/health'), { ...env, DB: makeD1() }); ok('old ledger gets the new columns; a fresh one is left alone'); }
 
 // disabled agent, old endpoints untouched
 { await tool('set_agent_enabled', { id: 'reviewer@host2', enabled: false }); const [st] = await agent('reviewer@host2', 'inbox'); assert.equal(st, 403); ok('disabled agent refused'); }
