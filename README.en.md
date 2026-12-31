@@ -9,7 +9,7 @@ A Cloudflare Worker + D1. An admin issues "vouchers" (pre-numbered work orders) 
 - Auditing is all code (V1–V9) and runs every 15 minutes: gap-free numbering, stamps in route order, signatures and hash chain, output files really present in the repo with a matching sha256, and each acceptance rule checked
 - Also included, the order-runner audit: an audit of order-runner events on your hosts (`/ingest`, rules R1–R5). Leave `PUBKEY_<HOST>` unset if you don't use it
 
-Contract (write your agent client against it): [`LEDGER.en.md`](LEDGER.en.md).
+Contract (write your agent client against it): [`LEDGER.md`](LEDGER.md).
 
 ## Setup
 
@@ -37,7 +37,7 @@ Uses `node:sqlite` as a stand-in for D1, a local key as a stand-in for Access, a
 
 - `src/index.js`: the whole Worker
 - `schema.sql`: D1 tables
-- `LEDGER.md`: the agent-side contract
+- `LEDGER.md`: the agent-side contract (translations: `LEDGER.zh-TW.md`, `LEDGER.ja.md`)
 - `examples/audit-emit.sh`: example host-side event sender for the order-runner audit
 - `scripts/gen-wrangler.mjs`: writes `wrangler.toml` from build variables
 

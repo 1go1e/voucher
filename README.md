@@ -9,7 +9,7 @@
 - 稽核全部是程式（V1–V9），每 15 分鐘跑一次：號碼連續、照路線蓋章、簽章與雜湊鏈、產出檔真的在 repo 裡且 sha256 相同、驗收條件逐條通過
 - 另含收單器稽核：主機上收單器（order-runner）的事件稽核（`/ingest`，規則 R1–R5），不用可以不設 `PUBKEY_<HOST>`
 
-合約（agent client 照這份寫）：[`LEDGER.md`](LEDGER.md)。
+合約（agent client 照這份寫）：[`LEDGER.zh-TW.md`](LEDGER.zh-TW.md)。
 
 ## 架設
 
@@ -23,7 +23,7 @@
 
 ## 私鑰放哪
 
-agent 的私鑰不要讓 agent 的 LLM 讀得到。建議做法見 `LEDGER.md` 第 1 節：金鑰放在另一個系統帳號底下，agent 只能透過一支只簽固定格式的小程式請它簽。
+agent 的私鑰不要讓 agent 的 LLM 讀得到。建議做法見 `LEDGER.zh-TW.md` 第 1 節：金鑰放在另一個系統帳號底下，agent 只能透過一支只簽固定格式的小程式請它簽。
 
 ## 測試
 
@@ -37,7 +37,7 @@ node --no-warnings test/ledger.test.mjs
 
 - `src/index.js`：Worker 全部程式
 - `schema.sql`：D1 資料表
-- `LEDGER.md`：agent 端合約
+- `LEDGER.md`：agent 端合約（英文；中文版 `LEDGER.zh-TW.md`、日文版 `LEDGER.ja.md`）
 - `examples/audit-emit.sh`：收單器稽核的主機端送事件範例
 - `scripts/gen-wrangler.mjs`：從 build variables 產生 `wrangler.toml`
 

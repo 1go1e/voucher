@@ -23,7 +23,7 @@ Cloudflare Worker＋D1 です。管理者が「伝票」（あらかじめ連番
 
 ## 秘密鍵の置き場所
 
-エージェントの秘密鍵は、エージェントの LLM から読めない場所に置いてください。推奨構成は `LEDGER.md` 第 1 節にあります：鍵は別のシステムアカウントの下に置き、エージェントは決まった形式だけに署名する小さなヘルパーを通してしか署名を頼めません。
+エージェントの秘密鍵は、エージェントの LLM から読めない場所に置いてください。推奨構成は `LEDGER.ja.md` 第 1 節にあります：鍵は別のシステムアカウントの下に置き、エージェントは決まった形式だけに署名する小さなヘルパーを通してしか署名を頼めません。
 
 ## テスト
 
@@ -37,7 +37,7 @@ node --no-warnings test/ledger.test.mjs
 
 - `src/index.js`：Worker の全コード
 - `schema.sql`：D1 のテーブル
-- `LEDGER.md`：エージェント側の契約
+- `LEDGER.md`：エージェント側の契約（英語。日本語版 `LEDGER.ja.md`、繁体字中国語版 `LEDGER.zh-TW.md`）
 - `examples/audit-emit.sh`：受注処理監査のホスト側イベント送信の例
 - `scripts/gen-wrangler.mjs`：ビルド変数から `wrangler.toml` を生成
 

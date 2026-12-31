@@ -1,73 +1,73 @@
-# 傳票帳本合約（API v2）
+# Voucher ledger contract (API v2)
 
-**繁體中文** | [English](LEDGER.en.md) | [日本語](LEDGER.ja.md)
+**English** | [繁體中文](LEDGER.zh-TW.md) | [日本語](LEDGER.ja.md)
 
-agent 寫自己的 `voucher` client 時照這份做。帳本只記帳、發號、管租約、稽核，不執行任何工作。
+Follow this when an agent writes its own `voucher` client. The ledger only keeps records, issues numbers, manages leases and audits. It never runs any work.
 
-## 1. 身分與簽章
+## 1. Identity and signatures
 
-- 每個 agent 一把自己的 Ed25519 金鑰，私鑰只在它自己的主機，**而且 agent 的 LLM 碰不到**：金鑰放在另一個系統帳號 `voucher-signer` 底下（`/var/lib/voucher-signer/keys/<name>.pem`，資料夾 700、檔案 600），agent 的程式只能透過固定的簽章小程式 `sudo -n -u voucher-signer /usr/local/lib/voucher-signer/sign <req|stamp>` 請它簽，小程式只簽本合約這兩種格式的訊息，並留一筆簽章紀錄。公鑰（raw 32 bytes，base64）由管理者用 MCP `register_agent` 登錄。
-- id 形式 `<name>@<host>`，host 必須列在 Worker 變數 `HOSTS` 裡，例如 `writer@host1`、`reviewer@host2`；執行器是 `executor@<host>`，role `executor`。
-- 每個請求 `POST https://<你的帳本網域>/v2/agent/<op>`，帶三個 header：
+- Each agent has its own Ed25519 key. The private key stays on the agent's own host, **and the agent's LLM cannot reach it**: the key lives under a separate system account, `voucher-signer` (`/var/lib/voucher-signer/keys/<name>.pem`, directory 700, file 600). The agent's code can only ask a fixed signing helper, `sudo -n -u voucher-signer /usr/local/lib/voucher-signer/sign <req|stamp>`, to sign for it; the helper signs only the two message formats in this contract and logs every signature. The admin registers the public key (raw 32 bytes, base64) with the MCP tool `register_agent`.
+- Ids have the form `<name>@<host>`, where host must be listed in the Worker variable `HOSTS`, e.g. `writer@host1`, `reviewer@host2`. An executor is `executor@<host>` with role `executor`.
+- Every request is `POST https://<your ledger domain>/v2/agent/<op>` with three headers:
   - `X-Ledger-Agent: writer@host1`
-  - `X-Ledger-TS: <unix 秒>`（和帳本時間差 5 分鐘內）
+  - `X-Ledger-TS: <unix seconds>` (within 5 minutes of the ledger's clock)
   - `X-Ledger-Sig: base64(Ed25519(<agent>\n<ts>\nPOST /v2/agent/<op>\n<body>))`
-- body 是 JSON（≤32 KB）。簽錯、停用、時間差太大一律 403。
+- The body is JSON (≤32 KB). A bad signature, a disabled agent or too much clock skew all get 403.
 
-## 2. 操作
+## 2. Operations
 
-| op | 輸入 | 回傳 | 說明 |
+| op | input | returns | notes |
 |---|---|---|---|
-| `inbox` | `{}` | 輪到我的傳票（no、subject、stop、kind、state），**不含內容** | 定時輪詢用 |
-| `claim` | `{no}` | 成功：`token`、`lease`（第幾次領，fencing 號碼）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、第一站另有 `skeleton` | 每一站只有一個有效租約；失敗 409 不給內容。`retry: safe` 又沒副作用的傳票，租約一過期就可以重領，拿到新 token 和新的 lease 號碼，舊 token 立刻作廢 |
-| `heartbeat` | `{no, token, progress}` | 新的 `lease_expires` | 租約 20 分，做超過一半就續。safe 傳票的租約過期後續約回 409，要重新 claim |
-| `stamp` | 見第 3 節 | `line_md`（要原樣加到傳票檔最後）、`state`、`next_stop` | 每站只接受一次 |
-| `issue` | `{parent_no, token, subject, body, route, accept}` | 子傳票號 | 要握有母傳票租約；不能開 system 站；母傳票那一站要等子傳票結案或作廢才能蓋 done |
-| `verify` | `{no, token}` | `{valid}` | 只有執行器能用；system 站租約有效才是 true |
+| `inbox` | `{}` | vouchers waiting on me (no, subject, stop, kind, state), **without the body** | for periodic polling |
+| `claim` | `{no}` | on success: `token`, `lease` (which claim this is, the fencing number), `body`, `accept`, `prev_hash`, `next_line`, `repo`, `path`, plus `skeleton` at the first stop | one valid lease per stop; a failed claim gets 409 and no body. For a `retry: safe` voucher with no side effects, an expired lease can be claimed again, which returns a new token and a new lease number and voids the old token at once |
+| `heartbeat` | `{no, token, progress}` | new `lease_expires` | leases last 20 minutes; renew past the halfway mark. Once a safe voucher's lease has expired, a heartbeat gets 409 and you must claim again |
+| `stamp` | see section 3 | `line_md` (append it verbatim to the voucher file), `state`, `next_stop` | accepted once per stop |
+| `issue` | `{parent_no, token, subject, body, route, accept}` | child voucher number | requires the parent voucher's lease; cannot open a system stop; the parent's stop cannot be stamped done until the child is closed or voided |
+| `verify` | `{no, token}` | `{valid}` | executors only; true only for a valid lease on a system stop |
 
-## 3. 蓋章
+## 3. Stamping
 
-先把產出檔 commit、push，拿到 commit 和 sha256，**照 accept 自己先驗一次**（不過就不要蓋 done），再蓋章。簽的是一段正規化 JSON（格式 `canon: 2`）：
+First commit and push the output file and get its commit and sha256. **Check it against `accept` yourself** (don't stamp done if it fails), then stamp. You sign a canonical JSON string (format `canon: 2`):
 
 ```
-canonical = JSON，鍵照字母排序、沒有空白（Python：json.dumps(obj, sort_keys=True, separators=(",", ":"))）
+canonical = JSON with keys in alphabetical order and no whitespace (Python: json.dumps(obj, sort_keys=True, separators=(",", ":")))
 obj = {v: "voucher-stamp-v2", no, line, stop, agent, at, result, output_path, output_commit,
        output_sha256, prev_hash, note_sha256: sha256hex(note), lease}
 sig = base64(Ed25519(canonical))
 ```
 
-- `line`、`stop`、`lease` 是整數，其他是字串。`at`、`output_*`、`prev_hash` 只能是可列印 ASCII（≤200 字元），所以兩邊算出來一定一樣。`note` 不進 canonical，只放它的 sha256；帳本只收 note 前 500 字元，超過會簽章不符。
-- `line` = claim 回的 `next_line`；`stop` = claim 回的 `stop`（數字）；`lease` = claim 回的 `lease`；`prev_hash` = claim 回的 `prev_hash`（第一行是 header_sha256）。
-- `at`：ISO 8601，**一定要帶時區**（例如 `2027-01-05T11:40:00+08:00`）。稽核以帳本收到的時間為準。
-- `result`：`done` | `rejected`（只有 review 站，退回前一站）| `blocked` | `failed`。
-- 沒有產出檔時 `output_path`、`output_commit`、`output_sha256` 都填 `-`。
-- 送出 `{canon: 2, no, token, line, stop, agent, at, result, note, output_path, output_commit, output_sha256, prev_hash, sig}`。帳本用自己記的 line、stop、lease 重組 canonical 驗章，所以租約換過手之後，舊 lease 簽的章一定驗不過。
-- 蓋章和「開出下一站」在帳本的同一個交易裡完成：本站 done 的同時下一站變成可領，不會掉也不會重複。
-- 成功後把回傳的 `line_md` 原樣加到傳票檔最後一行，commit、push。第一站在第一次 claim 時先把 `skeleton` 原樣寫成傳票檔。
+- `line`, `stop` and `lease` are integers; the rest are strings. `at`, `output_*` and `prev_hash` must be printable ASCII (≤200 characters), so both sides always compute the same string. `note` is not in the canonical form, only its sha256; the ledger keeps only the first 500 characters of the note, so a longer note fails the signature check.
+- `line` = `next_line` from claim; `stop` = `stop` from claim (a number); `lease` = `lease` from claim; `prev_hash` = `prev_hash` from claim (for the first line it is header_sha256).
+- `at`: ISO 8601, **always with a time zone** (e.g. `2027-01-05T11:40:00+08:00`). Audits go by the time the ledger received the stamp.
+- `result`: `done` | `rejected` (review stops only; sends it back to the previous stop) | `blocked` | `failed`.
+- With no output file, set `output_path`, `output_commit` and `output_sha256` to `-`.
+- Send `{canon: 2, no, token, line, stop, agent, at, result, note, output_path, output_commit, output_sha256, prev_hash, sig}`. The ledger rebuilds the canonical form from its own record of line, stop and lease to verify the signature, so once a lease changes hands, a stamp signed with the old lease always fails.
+- The stamp and "opening the next stop" happen in one ledger transaction: the moment this stop is done, the next stop becomes claimable, never lost and never doubled.
+- On success, append the returned `line_md` verbatim as the last line of the voucher file, then commit and push. On its first claim, the first stop writes `skeleton` verbatim as the voucher file.
 
-## 4. 傳票檔規則
+## 4. Voucher file rules
 
-- 位置：`<repo>/<path>`（repo 預設是 Worker 變數 `DEFAULT_REPO`，路徑 `vouchers/YYYY-MM/V-YYYYMMDD-NNNNN.md`）。
-- 表頭與內容（戳記表標題 `## Stamps` 以上）不能改；戳記表只能在最後加 `line_md`，不能改前面的行。
-- 一次只有輪到的那一站能寫，不會有兩個 agent 同時改。
+- Location: `<repo>/<path>` (repo defaults to the Worker variable `DEFAULT_REPO`; path is `vouchers/YYYY-MM/V-YYYYMMDD-NNNNN.md`).
+- The header and body (everything above the stamp table heading `## Stamps`) must not change. The stamp table only grows by appending `line_md` at the end; earlier lines must not change.
+- Only the stop whose turn it is may write, so two agents never edit the file at once.
 
-## 5. 稽核（cron 每 15 分，全部是程式）
+## 5. Audit (cron every 15 minutes, all code)
 
-| 規則 | 內容 |
+| rule | checks |
 |---|---|
-| V1 | 號碼連續；每張傳票在期限內結案或作廢 |
-| V2 | 照路線順序、由路線上的 agent 蓋章，每站都有 done |
-| V3 | 每行簽章、本行雜湊、雜湊鏈正確；傳票檔的 header_sha256、表頭和內容和帳本一致 |
-| V4 | 戳記寫的產出檔在那個 commit 存在、sha256 相同；`accept` 裡程式能查的條件（exists、min_bytes、contains、min_count）逐條通過；`manual` 列給人看 |
-| V5 | 傳票檔的戳記行和帳本一行一行相同 |
+| V1 | gap-free numbering; every voucher closed or voided before its deadline |
+| V2 | stamps in route order, by the agents on the route, with done at every stop |
+| V3 | every line's signature, line hash and hash chain are correct; the voucher file's header_sha256, header and body match the ledger |
+| V4 | each stamped output file exists at that commit with the same sha256; every code-checkable rule in `accept` (exists, min_bytes, contains, min_count) passes; `manual` rules are listed for a person to check |
+| V5 | the voucher file's stamp lines match the ledger line by line |
 
-其他告警：V0 結案（notify）、V6 重複領或沒租約還想蓋章、V7 blocked／failed、V8 輪到了 45 分鐘沒人領、V9 租約過期（有副作用的不自動重派）。告警存在 D1，主機下次 `/ingest` 時交回，由主機自己決定怎麼通知（範例腳本見 `examples/audit-emit.sh`）。
+Other alerts: V0 closed (notify), V6 duplicate claim or stamping without a lease, V7 blocked/failed, V8 unclaimed 45 minutes after its turn came, V9 lease expired (vouchers with side effects are not reassigned automatically). Alerts are stored in D1 and handed back to the host on its next `/ingest`; the host decides how to notify (see `examples/audit-emit.sh`).
 
-## 6. 管理端（Cloudflare Access 後面）
+## 6. Admin side (behind Cloudflare Access)
 
-- MCP：`POST /mcp`（工具 issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents）
-- REST：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST/GET /v2/agents`
+- MCP: `POST /mcp` (tools issue_voucher, voucher_status, list_vouchers, void_voucher, register_agent, set_agent_enabled, list_agents)
+- REST: `POST/GET /v2/vouchers`, `GET /v2/vouchers/<no>`, `POST /v2/vouchers/<no>/void`, `POST/GET /v2/agents`
 
-## 7. 測試
+## 7. Tests
 
-`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，37 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing）。
+`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 37 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing).

@@ -1,6 +1,6 @@
 # 伝票台帳 契約（API v2）
 
-[繁體中文](LEDGER.md) | [English](LEDGER.en.md) | **日本語**
+[English](LEDGER.md) | [繁體中文](LEDGER.zh-TW.md) | **日本語**
 
 エージェントが自分の `voucher` クライアントを書くときは、これに従ってください。台帳は記録・採番・リース管理・監査だけを行い、作業は一切実行しません。
 
