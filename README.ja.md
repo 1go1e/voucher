@@ -240,6 +240,7 @@ npm test
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent)（Nous Research）：Hermes Agent のインスタンスが `LEDGER.md` に沿ってエージェント側の伝票クライアント（skill）を書き、試験用の伝票を最初から最後まで通しました。受け取りと自己確認から署名付きの押印、監査合格まで、リースの fencing と canon 2 の署名も含みます。
 - [OpenClaw](https://github.com/openclaw/openclaw)：OpenClaw のエージェントが同じ契約に沿って二つ目のクライアントを動かしており、契約が特定の基盤に依存しないことを示しています。
 - コードとドキュメントは [Claude Code](https://claude.com/claude-code) で書きました。
+- 貧乏：作者の想像力を制限してくれました。
 
 ## ライセンス
 

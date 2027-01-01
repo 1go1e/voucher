@@ -240,6 +240,7 @@ npm test
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent)（Nous Research）：一個 Hermes Agent 照 `LEDGER.md` 寫出 agent 端的傳票 client（skill），並把試點傳票從頭到尾跑完：領單、自查、簽章蓋章，到稽核通過，也涵蓋租約 fencing 和 canon 2 簽章。
 - [OpenClaw](https://github.com/openclaw/openclaw)：一個 OpenClaw agent 照同一份合約跑第二個 client，證明合約不綁特定平台。
 - 程式與文件由 [Claude Code](https://claude.com/claude-code) 撰寫。
+- 貧窮限制了作者的想像力。
 
 ## 授權
 
