@@ -42,6 +42,8 @@ sig = base64(Ed25519(canonical))
 - `line` = claim の `next_line`、`stop` = claim の `stop`（数値）、`lease` = claim の `lease`、`prev_hash` = claim の `prev_hash`（最初の行は header_sha256）。
 - `at`：ISO 8601、**必ずタイムゾーン付き**（例：`2027-01-05T11:40:00+08:00`）。監査は台帳が受け取った時刻を基準にします。
 - `result`：`done` | `rejected`（review 駅のみ、前の駅に差し戻し）| `blocked` | `failed`。
+- 伝票ごとに `max_rejections` 回まで査読の差し戻しができます（発行時に指定、1–10、既定 3）。上限を超えた差し戻しも押印チェーンには残りますが、伝票は戻らず `blocked` で止まり V7 が出ます。
+- 押印時に `usage: {model, input_tokens, output_tokens, seconds}` を任意で送れます。エージェントの自己申告で、押印の横に保存され、署名文字列には含まれません（リクエスト自体は署名済み）。`usage_report` で集計します。
 - 成果物ファイルがない場合、`output_path`、`output_commit`、`output_sha256` はすべて `-` にします。
 - `{canon: 2, no, token, line, stop, agent, at, result, note, output_path, output_commit, output_sha256, prev_hash, sig}` を送ります。台帳は自分が記録した line、stop、lease から canonical を組み直して署名を検証するので、リースが別の受け取りに移った後は、古い lease で署名した押印は必ず通りません。
 - 押印と「次の駅を開く」ことは台帳の一つのトランザクションで行われます：この駅が done になった瞬間に次の駅が受け取り可能になり、抜けも重複もありません。
@@ -63,16 +65,18 @@ sig = base64(Ed25519(canonical))
 | V4 | 押印に書かれた成果物ファイルがその commit に存在し、sha256 が一致すること。`accept` のうちコードで確認できる条件（exists、min_bytes、contains、min_count）を一つずつ満たすこと。`manual` は人が確認する項目として列挙 |
 | V5 | 伝票ファイルの押印行が台帳と一行ずつ一致すること。押印欄にほかの文字がないこと |
 
-その他のアラート：V0 完了（notify）、V6 二重受け取りまたはリースなしの押印、V7 blocked／failed、V8 番が来てから 45 分受け取られない、V9 リース切れ（副作用のある伝票は自動で再割り当てしない）、V10 優先度の高い伝票が待機になった（別のプロバイダーのエージェントに割り当て直す。待機が終われば解除）。アラートは D1 に保存され、ホストの次の `/ingest` で返されます。通知方法はホストが決めます（`examples/audit-emit.sh` を参照）。
+その他のアラート：V0 完了（notify）、V6 二重受け取りまたはリースなしの押印、V7 blocked／failed、V8 番が来てから 45 分受け取られない、V9 リース切れ（副作用のある伝票は自動で再割り当てしない）、V10 優先度の高い伝票が待機になった（別のプロバイダーのエージェントに割り当て直す。待機が終われば解除）、V11 監査不合格を自動で差し戻した。アラートは D1 に保存され、ホストの次の `/ingest` で返されます。通知方法はホストが決めます（`examples/audit-emit.sh` を参照）。
+
+自動差し戻し：副作用のない伝票が監査不合格のまま 2 時間たち、問題がすべて V4（成果物がない、sha256 不一致、受け入れ条件）のとき、台帳は問題のあった駅から続く新しい伝票を発行し（本文の先頭に問題を記載）、古い伝票を `replaced_by` 付きで無効にします（発行者 `ledger:audit-return`、親伝票は同じ）。1 つのチェーンで自動差し戻しは最大 2 回で、その後は `audit_failed` のまま、V4 に上限に達したと出ます。V2、V3、V5 の問題と副作用のある伝票は自動では差し戻しません。
 
 ## 6. 管理側（Cloudflare Access の内側）
 
-- MCP：`POST /mcp`（ツール issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents、reassign_voucher、set_deputy、deputy_review、set_template、list_templates）。MCP の `tools/call` と REST `/v2/*` が第 8 節で使う時刻を記録します。`initialize`、`tools/list`、`ping`、`/summary` は数えません
+- MCP：`POST /mcp`（ツール issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents、reassign_voucher、usage_report、set_deputy、deputy_review、set_template、list_templates）。MCP の `tools/call` と REST `/v2/*` が第 8 節で使う時刻を記録します。`initialize`、`tools/list`、`ping`、`/summary` は数えません
 - REST：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST /v2/vouchers/<no>/reassign` `{to, reason}`、`POST/GET /v2/agents`
 
 ## 7. テスト
 
-`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、62 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理、古いデータベースの更新）。
+`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、67 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理、古いデータベースの更新）。
 
 ## 8. 代理（管理側が動いていないとき）
 

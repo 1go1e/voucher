@@ -337,6 +337,8 @@ const STOP_KINDS = new Set(['agent', 'note', 'review', 'system']);
 const RESULTS = new Set(['done', 'rejected', 'blocked', 'failed']);
 const PRIORITIES = ['high', 'normal', 'low']; // inbox order
 const MAX_STANDBY_MS = 7 * DAY;
+const MAX_AUDIT_RETURNS = 2;            // automatic returns after a failed audit, per chain
+const AUDIT_RETURN_AFTER_MS = 2 * HOUR; // give a late push this long before returning
 
 // Deputy (v2.3): tables added after the first release; CREATE IF NOT EXISTS is safe on any ledger.
 const DEPUTY_TABLES = [
@@ -356,8 +358,11 @@ const TEMPLATE_RE = /^[a-z][a-z0-9-]{1,40}$/;
 const schemaChecked = new WeakSet();
 async function upgradeSchema(env) {
   if (!env.DB || schemaChecked.has(env.DB)) return;
-  for (const col of ["priority TEXT NOT NULL DEFAULT 'normal'", 'standby_until_ms INTEGER', 'standby_reason TEXT']) {
-    try { await env.DB.prepare(`ALTER TABLE vouchers ADD COLUMN ${col}`).run(); }
+  const add = [['vouchers', "priority TEXT NOT NULL DEFAULT 'normal'"], ['vouchers', 'standby_until_ms INTEGER'], ['vouchers', 'standby_reason TEXT'],
+    ['vouchers', 'max_rejections INTEGER NOT NULL DEFAULT 3'], ['vouchers', 'audit_returns INTEGER NOT NULL DEFAULT 0'], ['vouchers', 'failed_ms INTEGER'],
+    ['stamps', 'usage TEXT']];
+  for (const [table, col] of add) {
+    try { await env.DB.prepare(`ALTER TABLE ${table} ADD COLUMN ${col}`).run(); }
     catch (e) { if (!/duplicate column|no such table/i.test(String(e && e.message))) throw e; }
   }
   for (const sql of DEPUTY_TABLES) await env.DB.prepare(sql).run();
@@ -496,6 +501,7 @@ async function issueVoucher(env, by, input, now = Date.now()) {
   const retry = input.retry === 'safe' && !side_effects ? 'safe' : 'never';
   const notify = input.notify ? 1 : 0;
   const priority = PRIORITIES.includes(input.priority) ? input.priority : 'normal';
+  const maxRej = Number.isInteger(Number(input.max_rejections)) && Number(input.max_rejections) >= 1 && Number(input.max_rejections) <= 10 ? Number(input.max_rejections) : 3;
   const repo = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(input.repo || '') ? input.repo : DEFAULT_REPO;
   const deadline_ms = Number.isFinite(Date.parse(input.deadline || '')) ? Date.parse(input.deadline) : now + 2 * DAY;
   const parent = input.parent_no || null;
@@ -520,10 +526,11 @@ async function issueVoucher(env, by, input, now = Date.now()) {
       env.DB.prepare("UPDATE ledger_seq SET n=n+1 WHERE k='voucher' AND n=?").bind(cur),
       env.DB.prepare(
         `INSERT INTO vouchers (no, seq, issued_ms, issued_by, subject, body, route, accept, side_effects, retry, notify, priority,
-           deadline_ms, repo, path, header_sha256, skeleton, parent_no, parent_stop, state, cur_stop, due_ms, last_hash)
-         SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',1,?,? WHERE changes()=1 AND (SELECT n FROM ledger_seq WHERE k='voucher')=?`
+           deadline_ms, repo, path, header_sha256, skeleton, parent_no, parent_stop, state, cur_stop, due_ms, last_hash, max_rejections, audit_returns)
+         SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',1,?,?,?,? WHERE changes()=1 AND (SELECT n FROM ledger_seq WHERE k='voucher')=?`
       ).bind(no, seq, now, by, subject, body.trim(), JSON.stringify(route), JSON.stringify(accept), side_effects, retry,
-        notify, priority, deadline_ms, repo, path, header_sha256, skeleton, parent, parent_stop, now, header_sha256, seq),
+        notify, priority, deadline_ms, repo, path, header_sha256, skeleton, parent, parent_stop, now, header_sha256, maxRej,
+        Number.isInteger(input._audit_returns) ? input._audit_returns : 0, seq),
     ]);
     } catch (e) { continue; } // lost a race on the number (UNIQUE); the batch rolled back, try the next one
     if (res[0].meta.changes === 1 && res[1].meta.changes === 1) {
@@ -695,6 +702,16 @@ async function agentStamp(env, agent, input, now) {
     output_sha256: String(input.output_sha256 || '-'), prev_hash: String(input.prev_hash || ''),
     note: String(input.note || '').slice(0, 500),
   };
+  // optional self-reported usage; not part of the signed stamp string, but the request itself is signed
+  let usage = null;
+  if (input.usage != null) {
+    const u = input.usage, n = (x) => (x == null ? null : Number(x));
+    if (typeof u !== 'object' || Array.isArray(u)) return [400, { error: 'usage must be an object' }];
+    usage = { model: u.model == null ? null : String(u.model).slice(0, 80), input_tokens: n(u.input_tokens), output_tokens: n(u.output_tokens), seconds: n(u.seconds) };
+    for (const k of ['input_tokens', 'output_tokens', 'seconds']) {
+      if (usage[k] != null && !(Number.isFinite(usage[k]) && usage[k] >= 0 && usage[k] < 1e10)) return [400, { error: `usage.${k} must be a number >= 0` }];
+    }
+  }
   st.note_sha256 = await sha256hex(st.note);
   if (!Number.isFinite(Date.parse(st.at)) || !/[+-][0-9]{2}:[0-9]{2}$|Z$/.test(st.at)) return [400, { error: 'at must be ISO 8601 with offset' }];
   if (!RESULTS.has(st.result)) return [400, { error: 'bad result' }];
@@ -722,17 +739,19 @@ async function agentStamp(env, agent, input, now) {
 
   let next = { state: v.state, cur_stop: v.cur_stop };
   if (st.result === 'done') next = v.cur_stop < route.length ? { state: 'open', cur_stop: v.cur_stop + 1 } : { state: 'returned', cur_stop: v.cur_stop };
-  else if (st.result === 'rejected') next = { state: 'open', cur_stop: v.cur_stop - 1 };
+  else if (st.result === 'rejected') next = v.rejections + 1 > (v.max_rejections || 3)
+    ? { state: 'blocked', cur_stop: v.cur_stop } // too many round trips: stop and let the admin side decide
+    : { state: 'open', cur_stop: v.cur_stop - 1 };
   else if (st.result === 'blocked') next = { state: 'blocked', cur_stop: v.cur_stop };
   else if (st.result === 'failed') next = { state: 'failed', cur_stop: v.cur_stop };
 
   const res = await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO stamps (no, line, stop, agent, at, received_ms, result, note, output_path, output_commit, output_sha256,
-         prev_hash, line_hash, sig, line_md, canon, lease) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+         prev_hash, line_hash, sig, line_md, canon, lease, usage) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
        WHERE (SELECT last_line FROM vouchers WHERE no=? AND lease_token=?)=?`
     ).bind(no, st.line, st.stop, st.agent, st.at, now, st.result, st.note, st.output_path, st.output_commit,
-      st.output_sha256, st.prev_hash, line_hash, sig, line_md, st.canon, st.lease, no, token, v.last_line),
+      st.output_sha256, st.prev_hash, line_hash, sig, line_md, st.canon, st.lease, usage ? JSON.stringify(usage) : null, no, token, v.last_line),
     env.DB.prepare(
       `UPDATE vouchers SET last_line=?, last_hash=?, state=?, cur_stop=?, due_ms=?, lease_token=NULL, lease_agent=NULL,
          lease_expires_ms=NULL, rejections=rejections+? WHERE no=? AND lease_token=? AND last_line=?`
@@ -742,6 +761,8 @@ async function agentStamp(env, agent, input, now) {
   await logEvent(env, agent.vm, 'stamp', no, now, { agent: agent.id, stop: st.stop, result: st.result });
   if (st.result === 'blocked' || st.result === 'failed') {
     await raise(env, 'V7', agent.vm, no, `${no} "${v.subject}" stop ${st.stop} ${agent.id} ${st.result}: ${st.note.slice(0, 120)}`, now);
+  } else if (st.result === 'rejected' && next.state === 'blocked') {
+    await raise(env, 'V7', agent.vm, no, `${no} "${v.subject}" was rejected ${v.rejections + 1} times (limit ${v.max_rejections || 3}); stopped at stop ${st.stop} for the admin side`, now);
   }
   return [200, { ok: true, line: st.line, lease: st.lease, line_hash, line_md, state: next.state, next_stop: next.state === 'open' ? route[next.cur_stop - 1] : null }];
 }
@@ -769,7 +790,7 @@ async function agentIssueChild(env, agent, input, now) {
     // a child stays inside its parent: same repo, and side effects only when the parent has them (default none)
     const side_effects = !!parent.side_effects && input.side_effects === true;
     const r = await issueVoucher(env, agent.id, { ...input, route, parent_no: parent.no, parent_stop: parent.cur_stop,
-      side_effects, retry: side_effects ? 'never' : (input.retry === 'never' ? 'never' : 'safe'), repo: parent.repo }, now);
+      side_effects, retry: side_effects ? 'never' : (input.retry === 'never' ? 'never' : 'safe'), repo: parent.repo, _audit_returns: 0 }, now);
     return [200, r];
   } catch (e) { return [400, { error: e.message }]; }
 }
@@ -777,17 +798,17 @@ async function agentIssueChild(env, agent, input, now) {
 // ---------------------------------------------------------------- Claude-side reads and admin
 async function voucherStatus(env, no) {
   const v = await env.DB.prepare(
-    'SELECT no, seq, subject, state, priority, cur_stop, route, repo, path, issued_ms, issued_by, due_ms, lease_agent, lease_expires_ms, standby_until_ms, standby_reason, claims, rejections, deadline_ms, closed_ms, audit, parent_no FROM vouchers WHERE no=?'
+    'SELECT no, seq, subject, state, priority, cur_stop, route, repo, path, issued_ms, issued_by, due_ms, lease_agent, lease_expires_ms, standby_until_ms, standby_reason, claims, rejections, max_rejections, audit_returns, deadline_ms, closed_ms, audit, parent_no FROM vouchers WHERE no=?'
   ).bind(no).first();
   if (!v) return null;
   const { results: stamps } = await env.DB.prepare(
-    'SELECT line, stop, agent, at, received_ms, result, note, output_path, output_commit FROM stamps WHERE no=? ORDER BY line'
+    'SELECT line, stop, agent, at, received_ms, result, note, output_path, output_commit, usage FROM stamps WHERE no=? ORDER BY line'
   ).bind(no).all();
   return {
     ...v, route: JSON.parse(v.route), audit: v.audit ? JSON.parse(v.audit) : null,
     issued: localIso(v.issued_ms), due: localIso(v.due_ms), deadline: v.deadline_ms ? localIso(v.deadline_ms) : null,
     standby_until: v.standby_until_ms && v.standby_until_ms > Date.now() ? localIso(v.standby_until_ms) : null,
-    stamps: stamps.map((s) => ({ ...s, received: localIso(s.received_ms) })),
+    stamps: stamps.map((s) => ({ ...s, usage: s.usage ? JSON.parse(s.usage) : null, received: localIso(s.received_ms) })),
   };
 }
 
@@ -984,8 +1005,10 @@ async function ledgerCron(env, now = Date.now()) {
         await env.DB.prepare('UPDATE vouchers SET audit=? WHERE no=?').bind(JSON.stringify({ ...a, at: nowIso(now) }), v.no).run();
         active.add(await raise(env, 'V5', vm, v.no, `${v.no} waiting for audit: ${a.pending}`, now));
       } else {
-        await env.DB.prepare("UPDATE vouchers SET state='audit_failed', audit=? WHERE no=?").bind(JSON.stringify({ ...a, at: nowIso(now) }), v.no).run();
-        active.add(await raise(env, 'V4', vm, v.no, `${v.no} "${v.subject}" failed audit: ${a.problems.slice(0, 3).join('; ')}`, now));
+        await env.DB.prepare("UPDATE vouchers SET state='audit_failed', audit=?, failed_ms=COALESCE(failed_ms, ?) WHERE no=?").bind(JSON.stringify({ ...a, at: nowIso(now) }), now, v.no).run();
+        const ret = await maybeAuditReturn(env, { ...v, failed_ms: v.failed_ms || now }, a, now);
+        if (ret.returned) active.add(await raise(env, 'V11', vm, ret.new_no, `${v.no} "${v.subject}" failed audit again after ${Math.round((now - (v.failed_ms || now)) / MIN)} minutes; returned to stop ${ret.stop} as ${ret.new_no} (return ${ret.n} of ${MAX_AUDIT_RETURNS})`, now));
+        else active.add(await raise(env, 'V4', vm, v.no, `${v.no} "${v.subject}" failed audit${ret.limit ? ' (automatic return limit reached)' : ''}: ${a.problems.slice(0, 3).join('; ')}`, now));
       }
     } else if (v.state === 'audit_failed') {
       active.add(`V4:${vm || '-'}:${v.no}`);
@@ -997,12 +1020,57 @@ async function ledgerCron(env, now = Date.now()) {
   // V6 (duplicate claim/stamp) is an event, kept 24h after the last sighting.
   const { results: openAl } = await env.DB.prepare("SELECT key, rule, last_ms, delivered_ms FROM alerts WHERE resolved_ms IS NULL AND rule LIKE 'V%'").all();
   const res = openAl.filter((a) => {
-    if (a.rule === 'V0') return !!a.delivered_ms;
+    if (a.rule === 'V0' || a.rule === 'V11') return !!a.delivered_ms;
     if (a.rule === 'V6') return now - a.last_ms > DAY;
     return !active.has(a.key);
   });
   if (res.length) await env.DB.batch(res.map((a) => env.DB.prepare('UPDATE alerts SET resolved_ms=? WHERE key=?').bind(now, a.key)));
   return { active: [...active], resolved: res.map((a) => a.key) };
+}
+
+// After a failed audit: if only output/acceptance problems remain (V4), the voucher has no side effects and the
+// failure has lasted AUDIT_RETURN_AFTER_MS, issue a voucher that continues from the failing stop with the
+// problems in its body, and void the old one (replaced_by). At most MAX_AUDIT_RETURNS per chain.
+async function maybeAuditReturn(env, v, a, now) {
+  if (!a.problems.length || a.problems.some((p) => !p.startsWith('V4'))) return {};
+  if (v.side_effects) return {};
+  if (now - (v.failed_ms || now) < AUDIT_RETURN_AFTER_MS) return {};
+  if ((v.audit_returns || 0) >= MAX_AUDIT_RETURNS) return { limit: true };
+  const stops = a.problems.map((p) => Number((p.match(/^V4 stop ([0-9]+)/) || [])[1])).filter((n) => n >= 1);
+  const route = JSON.parse(v.route);
+  const stop = stops.length ? Math.min(...stops) : route.length;
+  const rest = route.slice(stop - 1).map((r) => ({ agent: r.agent, kind: r.kind }));
+  const oldAccept = JSON.parse(v.accept), accept = {};
+  rest.forEach((_, i) => { if (oldAccept[stop + i]) accept[i + 1] = oldAccept[stop + i]; });
+  const n = (v.audit_returns || 0) + 1;
+  const note = `(Returned after a failed audit, ${n} of ${MAX_AUDIT_RETURNS}: continues ${v.no} from stop ${stop}. Fix these and stamp again:\n- ${a.problems.slice(0, 8).join('\n- ')})`;
+  let nv;
+  try {
+    nv = await issueVoucher(env, 'ledger:audit-return', { subject: v.subject, body: `${note}\n\n${v.body}`, route: rest, accept, side_effects: false,
+      retry: v.retry, notify: !!v.notify, priority: v.priority, repo: v.repo, parent_no: v.parent_no, parent_stop: v.parent_stop,
+      max_rejections: v.max_rejections, _audit_returns: n }, now);
+  } catch (e) { return {}; }
+  const r = await env.DB.prepare("UPDATE vouchers SET state='void', closed_ms=?, audit=? WHERE no=? AND state='audit_failed'")
+    .bind(now, JSON.stringify({ ...a, at: nowIso(now), void_by: 'ledger:audit-return', replaced_by: nv.no }), v.no).run();
+  if (r.meta.changes !== 1) { await voidVoucher(env, 'ledger:audit-return', nv.no, `${v.no} changed during the return`, now); return {}; }
+  await logEvent(env, rest[0].agent.split('@')[1], 'audit-return', v.no, now, { new_no: nv.no, stop, n });
+  return { returned: true, new_no: nv.no, stop, n };
+}
+
+async function usageReport(env, input, now) {
+  const since = Number.isFinite(Date.parse(input.since || '')) ? Date.parse(input.since) : now - 7 * DAY;
+  const by = input.by === 'model' ? 'model' : 'agent';
+  const { results } = await env.DB.prepare('SELECT agent, usage FROM stamps WHERE usage IS NOT NULL AND received_ms >= ?').bind(since).all();
+  const rows = {};
+  for (const s of results) {
+    const u = JSON.parse(s.usage); const k = by === 'model' ? (u.model || '(unknown)') : s.agent;
+    const r = rows[k] || (rows[k] = { [by]: k, stamps: 0, input_tokens: 0, output_tokens: 0, seconds: 0, with_tokens: 0 });
+    r.stamps++; r.seconds += u.seconds || 0;
+    if (u.input_tokens != null || u.output_tokens != null) { r.with_tokens++; r.input_tokens += u.input_tokens || 0; r.output_tokens += u.output_tokens || 0; }
+  }
+  const list = Object.values(rows).map((r) => ({ ...r, avg_seconds: r.stamps ? Math.round(r.seconds / r.stamps) : 0 }))
+    .sort((x, y) => y.input_tokens + y.output_tokens - (x.input_tokens + x.output_tokens) || y.seconds - x.seconds);
+  return { since: localIso(since), by, rows: list, note: 'self-reported by agents; stamps without usage are not counted' };
 }
 
 // ---------------------------------------------------------------- deputy (admin unavailable)
@@ -1249,13 +1317,13 @@ async function ledgerRoute(req, env, url) {
 
 // ---------------------------------------------------------------- MCP (streamable HTTP, JSON responses only)
 const MCP_TOOLS = [
-  { name: 'issue_voucher', description: 'Issue a voucher (the ledger assigns the next number). route is the ordered list of stops [{agent:"writer@host1", kind:"agent|note|review|system"}]; body states the goal and limits; accept holds per-stop acceptance rules that code can check {"1":[{type:"exists"|"min_bytes"|"contains"|"min_count"|"manual",...}]}. side_effects defaults to true; retry "safe" only applies when there are no side effects. priority high|normal|low (default normal) orders the inbox; a high-priority voucher put on standby raises V10.',
+  { name: 'issue_voucher', description: 'Issue a voucher (the ledger assigns the next number). route is the ordered list of stops [{agent:"writer@host1", kind:"agent|note|review|system"}]; body states the goal and limits; accept holds per-stop acceptance rules that code can check {"1":[{type:"exists"|"min_bytes"|"contains"|"min_count"|"manual",...}]}. side_effects defaults to true; retry "safe" only applies when there are no side effects. priority high|normal|low (default normal) orders the inbox; a high-priority voucher put on standby raises V10. max_rejections (1-10, default 3) caps review round trips; past it the voucher stops as blocked (V7).',
     inputSchema: { type: 'object', required: ['subject', 'body', 'route'], properties: {
       subject: { type: 'string' }, body: { type: 'string' },
       route: { type: 'array', items: { type: 'object', required: ['agent'], properties: { agent: { type: 'string' }, kind: { type: 'string' } } } },
       accept: { type: 'object' }, side_effects: { type: 'boolean' }, retry: { type: 'string', enum: ['never', 'safe'] },
       notify: { type: 'boolean' }, deadline: { type: 'string' }, repo: { type: 'string' },
-      priority: { type: 'string', enum: ['high', 'normal', 'low'] } } } },
+      priority: { type: 'string', enum: ['high', 'normal', 'low'] }, max_rejections: { type: 'integer' } } } },
   { name: 'voucher_status', description: 'Current state of one voucher: which stop it is at, every stamp, and the audit result.',
     inputSchema: { type: 'object', required: ['no'], properties: { no: { type: 'string' } } } },
   { name: 'list_vouchers', description: 'The latest 50 vouchers, optionally filtered by state (open, stale, blocked, failed, returned, closed, audit_failed, void). Also reports whether the numbering is gap-free.',
@@ -1276,6 +1344,8 @@ const MCP_TOOLS = [
       route: { type: 'array', items: { type: 'object', required: ['agent'], properties: { agent: { type: 'string' }, kind: { type: 'string' } } } },
       accept: { type: 'object' }, retry: { type: 'string', enum: ['never', 'safe'] }, notify: { type: 'boolean' },
       priority: { type: 'string', enum: ['high', 'normal', 'low'] }, repo: { type: 'string' }, remove: { type: 'boolean' } } } },
+  { name: 'usage_report', description: 'Model, tokens and time the agents reported on their stamps, summed by agent or by model since an ISO time (default 7 days).',
+    inputSchema: { type: 'object', properties: { since: { type: 'string' }, by: { type: 'string', enum: ['agent', 'model'] } } } },
   { name: 'reassign_voucher', description: 'Give the current stop of an open voucher to another agent (for example after V8 or V10). The route is signed, so the ledger issues a voucher that continues from that stop and voids the old one with replaced_by. reason is required.',
     inputSchema: { type: 'object', required: ['no', 'to', 'reason'], properties: { no: { type: 'string' }, to: { type: 'string' }, reason: { type: 'string' } } } },
   { name: 'list_templates', description: 'List the voucher templates the deputy may issue.', inputSchema: { type: 'object', properties: {} } },
@@ -1292,6 +1362,7 @@ async function mcpCall(env, email, name, args, now) {
     const { results } = await env.DB.prepare('SELECT id, vm, role, kinds, enabled, last_seen_ms FROM agents ORDER BY id').all();
     return { agents: results.map((a) => ({ ...a, last_seen: a.last_seen_ms ? localIso(a.last_seen_ms) : null })) };
   }
+  if (name === 'usage_report') return usageReport(env, args, now);
   if (name === 'reassign_voucher') return adminReassign(env, email, args, now);
   if (name === 'set_deputy') return setDeputy(env, args, now);
   if (name === 'deputy_review') return deputyReview(env, !!args.mark_seen, now);
@@ -1313,7 +1384,7 @@ async function mcpHandle(req, env, email, now) {
     const fail = (code, message) => ({ jsonrpc: '2.0', id: m.id, error: { code, message } });
     if (m.method === 'initialize') {
       return reply({ protocolVersion: m.params?.protocolVersion || '2025-06-18', capabilities: { tools: {} },
-        serverInfo: { name: LEDGER_NAME, version: '2.3.1' },
+        serverInfo: { name: LEDGER_NAME, version: '2.4.0' },
         instructions: 'Voucher ledger: issue, inspect and void vouchers, register agent public keys. It only keeps records and never runs any work.' });
     }
     if (m.method === 'ping') return reply({});

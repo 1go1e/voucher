@@ -42,6 +42,8 @@ sig = base64(Ed25519(canonical))
 - `line` = `next_line` from claim; `stop` = `stop` from claim (a number); `lease` = `lease` from claim; `prev_hash` = `prev_hash` from claim (for the first line it is header_sha256).
 - `at`: ISO 8601, **always with a time zone** (e.g. `2027-01-05T11:40:00+08:00`). Audits go by the time the ledger received the stamp.
 - `result`: `done` | `rejected` (review stops only; sends it back to the previous stop) | `blocked` | `failed`.
+- A voucher allows `max_rejections` review round trips (set at issue, 1–10, default 3). The rejection past that limit still goes on the chain, but the voucher stops as `blocked` with V7 instead of going back.
+- Optional `usage: {model, input_tokens, output_tokens, seconds}` may be sent with a stamp. It is self-reported, stored beside the stamp and not part of the canonical string (the request itself is signed); `usage_report` sums it.
 - With no output file, set `output_path`, `output_commit` and `output_sha256` to `-`.
 - Send `{canon: 2, no, token, line, stop, agent, at, result, note, output_path, output_commit, output_sha256, prev_hash, sig}`. The ledger rebuilds the canonical form from its own record of line, stop and lease to verify the signature, so once a lease changes hands, a stamp signed with the old lease always fails.
 - The stamp and "opening the next stop" happen in one ledger transaction: the moment this stop is done, the next stop becomes claimable, never lost and never doubled.
@@ -63,16 +65,18 @@ sig = base64(Ed25519(canonical))
 | V4 | each stamped output file exists at that commit with the same sha256; every code-checkable rule in `accept` (exists, min_bytes, contains, min_count) passes; `manual` rules are listed for a person to check |
 | V5 | the voucher file's stamp lines match the ledger line by line, with no other text in the stamp section |
 
-Other alerts: V0 closed (notify), V6 duplicate claim or stamping without a lease, V7 blocked/failed, V8 unclaimed 45 minutes after its turn came, V9 lease expired (vouchers with side effects are not reassigned automatically), V10 a high-priority voucher was put on standby (reassign it to an agent on another provider; it clears when the standby ends). Alerts are stored in D1 and handed back to the host on its next `/ingest`; the host decides how to notify (see `examples/audit-emit.sh`).
+Other alerts: V0 closed (notify), V6 duplicate claim or stamping without a lease, V7 blocked/failed, V8 unclaimed 45 minutes after its turn came, V9 lease expired (vouchers with side effects are not reassigned automatically), V10 a high-priority voucher was put on standby (reassign it to an agent on another provider; it clears when the standby ends), V11 a failed audit was returned automatically. Alerts are stored in D1 and handed back to the host on its next `/ingest`; the host decides how to notify (see `examples/audit-emit.sh`).
+
+Automatic return: when a voucher without side effects has failed its audit for 2 hours and every problem is a V4 (missing output, sha256 mismatch, acceptance rule), the ledger issues a voucher that continues from the failing stop, with the problems at the top of its body, and voids the old one with `replaced_by` (issued by `ledger:audit-return`, same parent). A chain gets at most 2 automatic returns; after that it stays `audit_failed` and V4 says the limit was reached. V2, V3 and V5 problems, and vouchers with side effects, are never returned automatically.
 
 ## 6. Admin side (behind Cloudflare Access)
 
-- MCP: `POST /mcp` (tools issue_voucher, voucher_status, list_vouchers, void_voucher, register_agent, set_agent_enabled, list_agents, reassign_voucher, set_deputy, deputy_review, set_template, list_templates). MCP `tools/call` and REST `/v2/*` calls record the time that section 8 uses; `initialize`, `tools/list`, `ping` and `/summary` do not
+- MCP: `POST /mcp` (tools issue_voucher, voucher_status, list_vouchers, void_voucher, register_agent, set_agent_enabled, list_agents, reassign_voucher, usage_report, set_deputy, deputy_review, set_template, list_templates). MCP `tools/call` and REST `/v2/*` calls record the time that section 8 uses; `initialize`, `tools/list`, `ping` and `/summary` do not
 - REST: `POST/GET /v2/vouchers`, `GET /v2/vouchers/<no>`, `POST /v2/vouchers/<no>/void`, `POST /v2/vouchers/<no>/reassign` `{to, reason}`, `POST/GET /v2/agents`
 
 ## 7. Tests
 
-`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 62 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy, upgrading an older database).
+`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 67 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy, upgrading an older database).
 
 ## 8. Deputy (when the admin side is quiet)
 

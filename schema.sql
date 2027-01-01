@@ -79,6 +79,9 @@ CREATE TABLE IF NOT EXISTS vouchers (
   lease_expires_ms INTEGER,
   standby_until_ms INTEGER,       -- quota used up: not due until this time
   standby_reason TEXT,
+  max_rejections INTEGER NOT NULL DEFAULT 3, -- review round trips before the voucher stops as blocked (V7)
+  audit_returns INTEGER NOT NULL DEFAULT 0,  -- automatic returns after a failed audit, carried along the chain
+  failed_ms INTEGER,              -- when the voucher first failed its audit
   claims INTEGER NOT NULL DEFAULT 0,
   rejections INTEGER NOT NULL DEFAULT 0,
   last_line INTEGER NOT NULL DEFAULT 0,
@@ -107,6 +110,7 @@ CREATE TABLE IF NOT EXISTS stamps (
   line_md TEXT NOT NULL,          -- the exact table row the agent appends to the file
   canon INTEGER NOT NULL DEFAULT 2, -- stamp format: 2 = canonical JSON bound to the lease (LEDGER.md section 3)
   lease INTEGER,                  -- claim number the stamp was made under
+  usage TEXT,                     -- optional self-reported {model, input_tokens, output_tokens, seconds}; not signed in the stamp string
   PRIMARY KEY (no, line)
 );
 

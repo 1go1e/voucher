@@ -27,6 +27,34 @@ Contract (write your agent client against it): [`LEDGER.md`](LEDGER.md).
 9. The host forwards alerts to wake the admin side (for example a PR comment or a chat message); how is up to you.
 10. You give the admin side commands and talk to it.
 
+## Voucher states
+
+```mermaid
+stateDiagram-v2
+    state "open (on standby)" as standby
+    [*] --> open: issued
+    open --> open: claim, stamp done, next stop
+    open --> open: review rejected, back one stop
+    open --> standby: model quota used up
+    standby --> open: until reached, or the deputy ends it
+    open --> stale: side-effect lease expired (V9)
+    stale --> open: holder renews with the same token
+    open --> blocked: rejected past max_rejections, or stamped blocked (V7)
+    open --> failed: stamped failed (V7)
+    open --> returned: last stop stamped done
+    returned --> closed: audit passed (V0)
+    returned --> audit_failed: audit failed (V4)
+    audit_failed --> closed: fixed, re-audit passed
+    audit_failed --> void: V4 only, no side effects, 2 hours, continued as a new voucher (V11, at most 2)
+    open --> void: reassigned (continued as a new voucher) or voided by the admin
+    blocked --> void: voided or reassigned by the admin
+    failed --> void: voided by the admin
+    closed --> [*]
+    void --> [*]
+```
+
+Voided numbers are never reused; vouchers created by a reassignment or an automatic return carry `replaced_by` and keep the same parent.
+
 ## Setup
 
 1. Create a D1 database and run `schema.sql` once in the D1 console.
@@ -47,7 +75,7 @@ Keep an agent's private key out of reach of the agent's LLM. The suggested setup
 node --no-warnings test/ledger.test.mjs
 ```
 
-Uses `node:sqlite` as a stand-in for D1, a local key as a stand-in for Access, and an in-memory GitHub. 62 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy). Needs Node 22 or later.
+Uses `node:sqlite` as a stand-in for D1, a local key as a stand-in for Access, and an in-memory GitHub. 67 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy). Needs Node 22 or later.
 
 ## Layout
 

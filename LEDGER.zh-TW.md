@@ -42,6 +42,8 @@ sig = base64(Ed25519(canonical))
 - `line` = claim 回的 `next_line`；`stop` = claim 回的 `stop`（數字）；`lease` = claim 回的 `lease`；`prev_hash` = claim 回的 `prev_hash`（第一行是 header_sha256）。
 - `at`：ISO 8601，**一定要帶時區**（例如 `2027-01-05T11:40:00+08:00`）。稽核以帳本收到的時間為準。
 - `result`：`done` | `rejected`（只有 review 站，退回前一站）| `blocked` | `failed`。
+- 每張傳票允許 `max_rejections` 次審稿退回（開單時設，1–10，預設 3）。超過上限的那次退回仍會記進戳記鏈，但傳票不再退回，改停在 `blocked` 並發 V7。
+- 蓋章時可以另外送 `usage: {model, input_tokens, output_tokens, seconds}`（選填）。這是 agent 自報，存在戳記旁邊，不進簽章字串（整個請求本身有簽章）；`usage_report` 會加總。
 - 沒有產出檔時 `output_path`、`output_commit`、`output_sha256` 都填 `-`。
 - 送出 `{canon: 2, no, token, line, stop, agent, at, result, note, output_path, output_commit, output_sha256, prev_hash, sig}`。帳本用自己記的 line、stop、lease 重組 canonical 驗章，所以租約換過手之後，舊 lease 簽的章一定驗不過。
 - 蓋章和「開出下一站」在帳本的同一個交易裡完成：本站 done 的同時下一站變成可領，不會掉也不會重複。
@@ -63,16 +65,18 @@ sig = base64(Ed25519(canonical))
 | V4 | 戳記寫的產出檔在那個 commit 存在、sha256 相同；`accept` 裡程式能查的條件（exists、min_bytes、contains、min_count）逐條通過；`manual` 列給人看 |
 | V5 | 傳票檔的戳記行和帳本一行一行相同，戳記區沒有其他文字 |
 
-其他告警：V0 結案（notify）、V6 重複領或沒租約還想蓋章、V7 blocked／failed、V8 輪到了 45 分鐘沒人領、V9 租約過期（有副作用的不自動重派）、V10 高優先傳票被設成待命（改派給別家 provider 的 agent；待命結束就解除）。告警存在 D1，主機下次 `/ingest` 時交回，由主機自己決定怎麼通知（範例腳本見 `examples/audit-emit.sh`）。
+其他告警：V0 結案（notify）、V6 重複領或沒租約還想蓋章、V7 blocked／failed、V8 輪到了 45 分鐘沒人領、V9 租約過期（有副作用的不自動重派）、V10 高優先傳票被設成待命（改派給別家 provider 的 agent；待命結束就解除）、V11 稽核不過已自動退回。告警存在 D1，主機下次 `/ingest` 時交回，由主機自己決定怎麼通知（範例腳本見 `examples/audit-emit.sh`）。
+
+自動退回：沒有副作用的傳票稽核不過滿 2 小時，而且問題全是 V4（產出不在、sha256 不符、驗收條件沒過），帳本就開一張從出問題那站接續的新傳票，body 開頭寫著這些問題，舊的作廢並記 `replaced_by`（開單者 `ledger:audit-return`，母傳票不變）。同一條鏈最多自動退回 2 次，之後停在 `audit_failed`，V4 會寫已達上限。V2、V3、V5 的問題和有副作用的傳票一律不自動退回。
 
 ## 6. 管理端（Cloudflare Access 後面）
 
-- MCP：`POST /mcp`（工具 issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents、reassign_voucher、set_deputy、deputy_review、set_template、list_templates）。MCP 的 `tools/call` 和 REST `/v2/*` 會記下第 8 節用到的時間；`initialize`、`tools/list`、`ping` 和 `/summary` 不算
+- MCP：`POST /mcp`（工具 issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents、reassign_voucher、usage_report、set_deputy、deputy_review、set_template、list_templates）。MCP 的 `tools/call` 和 REST `/v2/*` 會記下第 8 節用到的時間；`initialize`、`tools/list`、`ping` 和 `/summary` 不算
 - REST：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST /v2/vouchers/<no>/reassign` `{to, reason}`、`POST/GET /v2/agents`
 
 ## 7. 測試
 
-`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，62 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理、舊資料庫升級）。
+`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，67 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理、舊資料庫升級）。
 
 ## 8. 代理（管理端沒動靜時）
 

@@ -27,6 +27,34 @@
 9. 主機把警報轉給管理端叫醒它（例如在 PR 留言或傳訊息），怎麼通知由你決定。
 10. 你對管理端下令、對話。
 
+## 傳票狀態
+
+```mermaid
+stateDiagram-v2
+    state "open（待命中）" as standby
+    [*] --> open: 開單
+    open --> open: 領單、蓋 done 進下一站
+    open --> open: 審稿 rejected 退回上一站
+    open --> standby: 模型額度用完
+    standby --> open: 到了 until，或代理提早結束
+    open --> stale: 有副作用的租約過期（V9）
+    stale --> open: 原持有者用同一個 token 續約
+    open --> blocked: 退回超過 max_rejections，或 agent 蓋 blocked（V7）
+    open --> failed: agent 蓋 failed（V7）
+    open --> returned: 最後一站蓋 done
+    returned --> closed: 稽核通過（V0）
+    returned --> audit_failed: 稽核不過（V4）
+    audit_failed --> closed: 補好後重查通過
+    audit_failed --> void: 只剩 V4、沒有副作用、滿 2 小時，接續開新單（V11，最多 2 次）
+    open --> void: 改派（接續開新單）或管理端作廢
+    blocked --> void: 管理端作廢或改派
+    failed --> void: 管理端作廢
+    closed --> [*]
+    void --> [*]
+```
+
+作廢的傳票號碼不會重用；改派和自動退回開的新單會記 `replaced_by`，母傳票不變。
+
 ## 架設
 
 1. 建一個 D1 資料庫，在 D1 console 跑一次 `schema.sql`。
@@ -47,7 +75,7 @@ agent 的私鑰不要讓 agent 的 LLM 讀得到。建議做法見 `LEDGER.zh-TW
 node --no-warnings test/ledger.test.mjs
 ```
 
-用 `node:sqlite` 假裝 D1、本機金鑰假裝 Access、記憶體假裝 GitHub，62 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理）。需要 Node 22 以上。
+用 `node:sqlite` 假裝 D1、本機金鑰假裝 Access、記憶體假裝 GitHub，67 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理）。需要 Node 22 以上。
 
 ## 目錄
 

@@ -473,6 +473,67 @@ async function oneStop(subject, accept) {
   const o = { path: '/etc/passwd', commit: '4444444aaa', text: 'x' };
   assert.equal((await stamp('writer@host1', c, { output: o }))[0], 400);
   const [, R] = await stamp('writer@host1', c, {}); assert.ok(R.ok); ok('absolute output paths refused'); }
+// v2.4: review round-trip cap, usage on stamps, automatic return after a failed audit
+const auditOf = (no) => JSON.parse(env.DB.raw.prepare('SELECT audit FROM vouchers WHERE no=?').get(no).audit || '{}');
+async function reaudit2(no) { const at0 = JSON.stringify(auditOf(no));
+  for (let i = 0; i < 12; i++) { advance(15 * 60 * 1000); await cron(); const v = env.DB.raw.prepare('SELECT state, audit FROM vouchers WHERE no=?').get(no);
+    if (v.state === 'void' || JSON.stringify(auditOf(no)) !== at0) break; }
+  return env.DB.raw.prepare('SELECT state, audit FROM vouchers WHERE no=?').get(no); }
+{ const RV = await tool('issue_voucher', { subject: 'round trips', body: 'write then review', route: [{ agent: 'writer@host1' }, { agent: 'reviewer@host2', kind: 'review' }], max_rejections: 1 });
+  let [, c] = await agent('writer@host1', 'claim', { no: RV.no }); await stamp('writer@host1', c, {});
+  [, c] = await agent('reviewer@host2', 'claim', { no: RV.no }); let [st, R] = await stamp('reviewer@host2', c, { result: 'rejected', note: 'redo' });
+  assert.equal(R.state, 'open'); assert.equal(R.next_stop.agent, 'writer@host1');
+  [, c] = await agent('writer@host1', 'claim', { no: RV.no }); await stamp('writer@host1', c, {});
+  [, c] = await agent('reviewer@host2', 'claim', { no: RV.no }); [st, R] = await stamp('reviewer@host2', c, { result: 'rejected', note: 'still wrong' });
+  assert.equal(st, 200); assert.equal(R.state, 'blocked'); assert.ok(openAlert('V7', RV.no));
+  assert.match(alerts().find((a) => a.rule === 'V7' && a.order_id === RV.no).message, /rejected 2 times \(limit 1\)/);
+  assert.equal((await tool('voucher_status', { no: RV.no })).max_rejections, 1);
+  ok('review round trips are capped: past max_rejections the voucher stops as blocked (V7)');
+  await tool('void_voucher', { no: RV.no, reason: 'test cleanup' }); }
+{ const U = await tool('issue_voucher', { subject: 'usage', body: 'u', route: [{ agent: 'writer@host1' }, { agent: 'reviewer@host2' }], side_effects: false, retry: 'safe' });
+  let [, c] = await agent('writer@host1', 'claim', { no: U.no });
+  assert.equal((await agent('writer@host1', 'stamp', { no: U.no, token: c.token, usage: { seconds: -1 } }))[0], 400);
+  const st0 = { no: c.no, line: c.next_line, stop: c.stop, agent: 'writer@host1', at: '2027-01-01T10:00:00+08:00', result: 'done', output_path: '-', output_commit: '-', output_sha256: '-', prev_hash: c.prev_hash, note: 'x' };
+  const note_sha256 = await sha(st0.note);
+  const sig = await sign('writer@host1', canonJson({ v: 'voucher-stamp-v2', ...st0, note: undefined, note_sha256, lease: c.lease }));
+  let [st, R] = await agent('writer@host1', 'stamp', { ...st0, canon: 2, token: c.token, sig, usage: { model: 'model-a', input_tokens: 1200, output_tokens: 300, seconds: 95 } });
+  assert.equal(st, 200);
+  [, c] = await agent('reviewer@host2', 'claim', { no: U.no });
+  const st1 = { no: c.no, line: c.next_line, stop: c.stop, agent: 'reviewer@host2', at: '2027-01-01T10:05:00+08:00', result: 'done', output_path: '-', output_commit: '-', output_sha256: '-', prev_hash: c.prev_hash, note: 'y' };
+  const sig1 = await sign('reviewer@host2', canonJson({ v: 'voucher-stamp-v2', ...st1, note: undefined, note_sha256: await sha('y'), lease: c.lease }));
+  [st] = await agent('reviewer@host2', 'stamp', { ...st1, canon: 2, token: c.token, sig: sig1, usage: { model: 'model-b', seconds: 40 } });
+  assert.equal(st, 200);
+  const vs = await tool('voucher_status', { no: U.no }); assert.equal(vs.stamps[0].usage.input_tokens, 1200); assert.equal(vs.stamps[1].usage.model, 'model-b');
+  const ra = await tool('usage_report', { by: 'agent' }); const w = ra.rows.find((r) => r.agent === 'writer@host1');
+  assert.equal(w.input_tokens, 1200); assert.equal(w.output_tokens, 300); assert.equal(w.seconds, 95);
+  const rm = await tool('usage_report', { by: 'model' }); assert.ok(rm.rows.find((r) => r.model === 'model-b' && r.with_tokens === 0 && r.seconds === 40));
+  ok('stamps may carry model, tokens and seconds; usage_report sums them by agent or model'); }
+{ const A = await tool('issue_voucher', { subject: 'needs DOIs', body: 'list DOIs', route: [{ agent: 'writer@host1' }], side_effects: false, retry: 'safe',
+    accept: { 1: [{ type: 'contains', text: 'DOI' }] } });
+  let cur = A.no;
+  const runOnce = async (no, i) => {
+    const [, c] = await agent('writer@host1', 'claim', { no });
+    const o = { path: `out/doi-${i}.md`, commit: `5555${i}55aaa`, text: 'no identifiers here' }; repoFiles.set(`${o.path}@${o.commit}`, o.text);
+    const [, R] = await stamp('writer@host1', c, { output: o });
+    const path = (await tool('voucher_status', { no })).path;
+    repoFiles.set(`${path}@HEAD`, (c.skeleton || '') + R.line_md + '\n');
+  };
+  await runOnce(cur, 0);
+  let v = await reaudit2(cur); assert.equal(v.state, 'audit_failed'); assert.ok(openAlert('V4', cur));
+  ok('failed audit (V4 only): waits, no return within 2 hours');
+  for (let n = 1; n <= 2; n++) {
+    for (let i = 0; i < 12 && v.state !== 'void'; i++) v = await reaudit2(cur);
+    assert.equal(v.state, 'void'); const nx = JSON.parse(v.audit).replaced_by; assert.ok(nx);
+    const row = env.DB.raw.prepare('SELECT issued_by, audit_returns, body, side_effects FROM vouchers WHERE no=?').get(nx);
+    assert.equal(row.issued_by, 'ledger:audit-return'); assert.equal(row.audit_returns, n); assert.match(row.body, /does not contain "DOI"/); assert.equal(row.side_effects, 0);
+    assert.ok(alerts().some((a) => a.rule === 'V11' && a.order_id === nx));
+    cur = nx; await runOnce(cur, n); v = await reaudit2(cur);
+  }
+  ok('after 2 hours a V4-only failure returns to the failing stop as a new voucher, with the problems in its body (V11)');
+  for (let i = 0; i < 14; i++) v = await reaudit2(cur);
+  assert.equal(v.state, 'audit_failed'); assert.match(alerts().find((a) => a.rule === 'V4' && a.order_id === cur).message, /return limit reached/);
+  ok('at most 2 automatic returns; then it stays audit_failed with V4 saying the limit was reached');
+  await tool('void_voucher', { no: cur, reason: 'test cleanup' }); }
 // a ledger created before priority/standby existed is upgraded on the first request
 { const old = makeD1(); old.raw.exec('DROP TABLE vouchers');
   old.raw.exec(readFileSync(new URL('schema.sql', here), 'utf8').match(/CREATE TABLE IF NOT EXISTS vouchers \([\s\S]*?\n\);/)[0]

@@ -27,6 +27,34 @@ Cloudflare Worker＋D1 です。管理者が「伝票」（あらかじめ連番
 9. ホストはアラートを管理側に転送して起こします（PR へのコメントやメッセージなど。方法は自由です）。
 10. あなたが管理側に指示し、会話します。
 
+## 伝票の状態
+
+```mermaid
+stateDiagram-v2
+    state "open（待機中）" as standby
+    [*] --> open: 発行
+    open --> open: 受け取り、done を押して次の駅へ
+    open --> open: 査読 rejected で前の駅へ
+    open --> standby: モデル枠を使い切った
+    standby --> open: until に達した、または代理が早めに終了
+    open --> stale: 副作用のある伝票のリース切れ（V9）
+    stale --> open: 保持者が同じ token で更新
+    open --> blocked: max_rejections 超過、または blocked を押した（V7）
+    open --> failed: failed を押した（V7）
+    open --> returned: 最後の駅が done を押した
+    returned --> closed: 監査合格（V0）
+    returned --> audit_failed: 監査不合格（V4）
+    audit_failed --> closed: 修正後の再監査で合格
+    audit_failed --> void: V4 のみ、副作用なし、2 時間経過で新しい伝票として続行（V11、最大 2 回）
+    open --> void: 付け替え（新しい伝票として続行）または管理側が無効化
+    blocked --> void: 管理側が無効化または付け替え
+    failed --> void: 管理側が無効化
+    closed --> [*]
+    void --> [*]
+```
+
+無効にした番号は再利用しません。付け替えや自動差し戻しで作られた伝票は `replaced_by` でつながり、親伝票は変わりません。
+
 ## セットアップ
 
 1. D1 データベースを作り、D1 コンソールで `schema.sql` を一度実行します。
@@ -47,7 +75,7 @@ Cloudflare Worker＋D1 です。管理者が「伝票」（あらかじめ連番
 node --no-warnings test/ledger.test.mjs
 ```
 
-`node:sqlite` で D1 を、ローカル鍵で Access を、メモリ上で GitHub を代用し、62 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理）。Node 22 以上が必要です。
+`node:sqlite` で D1 を、ローカル鍵で Access を、メモリ上で GitHub を代用し、67 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理）。Node 22 以上が必要です。
 
 ## 構成
 
