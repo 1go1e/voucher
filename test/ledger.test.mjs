@@ -180,6 +180,7 @@ assert.equal(cs, 200); assert.ok(C1.token && C1.body.includes('300') && C1.skele
 
 // the agent writes the skeleton and its output to the repo
 let fileText = C1.skeleton;
+assert.equal(C1.prev_output, null); assert.equal(C1.file_md, C1.skeleton.replace(/\r\n/g, '\n'));
 const out1 = { path: 'out/2026-12/20261231-1140_writer_metformin.md', commit: 'abc1234def', text: '# Report\n- a\n- b\n- c\n' };
 repoFiles.set(`${out1.path}@${out1.commit}`, out1.text);
 { const [st, r] = await stamp('writer@host1', C1, { output: out1, prevHash: '0'.repeat(64) }); assert.equal(st, 409); assert.ok(r.expected); ok('wrong prev_hash refused'); }
@@ -199,6 +200,9 @@ ok('stamp 1 accepted, voucher moves to reviewer');
 // reviewer reviews: reject once, writer redoes, reviewer passes
 let [, C2] = await agent('reviewer@host2', 'claim', { no: V.no });
 assert.equal(C2.stop, 2); assert.equal(C2.skeleton, null);
+{ assert.equal(C2.file_md, fileText, 'claim carries the whole voucher file as the ledger knows it'); assert.equal(C2.file_sha256, await sha(fileText));
+  assert.deepEqual(C2.prev_output, { stop: 1, line: 1, path: out1.path, commit: out1.commit, sha256: await sha(out1.text) });
+  ok('claim carries file_md (any stop can repair an unpushed file) and the previous stop output to verify'); }
 { const [st, R] = await stamp('reviewer@host2', C2, { result: 'rejected', note: 'three DOIs wrong, sent back' }); assert.equal(st, 200); assert.equal(R.next_stop.agent, 'writer@host1'); fileText += R.line_md + '\n'; ok('review stop can reject back to stop 1'); }
 { const [, C1b] = await agent('writer@host1', 'claim', { no: V.no });
   const out1b = { ...out1, commit: 'abc9999def', text: '# Report v2\n- a\n- b\n- c\n- d\n' }; repoFiles.set(`${out1b.path}@${out1b.commit}`, out1b.text);

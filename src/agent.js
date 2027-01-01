@@ -97,6 +97,12 @@ export async function agentClaim(env, agent, input, now) {
   await logEvent(env, agent.vm, takeover ? 'claim-fenced' : 'claim', no, now, { agent: agent.id, stop: v.cur_stop, lease: v.claims + 1 });
   // every claim of stop 1 before its first stamp gets the skeleton: a fenced first holder may have died before pushing
   const firstClaim = v.last_line === 0 && v.cur_stop === 1;
+  // the whole voucher file as the ledger knows it, so any stop can repair a file a previous holder failed to push,
+  // and the latest finished output, so this stop can check it before starting (path, commit, sha256)
+  const rows = (await env.DB.prepare('SELECT line, stop, result, output_path, output_commit, output_sha256, line_md FROM stamps WHERE no=? ORDER BY line').bind(no).all()).results || [];
+  const file_md = String(v.skeleton || '').replace(/\r\n/g, '\n') + rows.map((r) => r.line_md + '\n').join('');
+  const lastDone = [...rows].reverse().find((r) => r.result === 'done' && r.output_path && r.output_path !== '-');
+  const prev_output = lastDone ? { stop: lastDone.stop, line: lastDone.line, path: lastDone.output_path, commit: lastDone.output_commit, sha256: lastDone.output_sha256 } : null;
   return [200, {
     no, stop: v.cur_stop, kind: s.kind, token, lease: v.claims + 1, lease_expires: nowIso(expires),
     subject: v.subject, body: v.body, accept: JSON.parse(v.accept)[v.cur_stop] || [],
@@ -104,6 +110,7 @@ export async function agentClaim(env, agent, input, now) {
     repo: v.repo, path: v.path, prev_hash: v.last_hash, next_line: v.last_line + 1,
     // stop 1 writes the file (or leaves an identical one in place); later stops append to it
     skeleton: firstClaim ? v.skeleton : null,
+    file_md, file_sha256: await sha256hex(file_md), prev_output,
   }];
 }
 
