@@ -25,3 +25,5 @@ database_id = "<your D1 database id>"
 #   PUBKEY_<HOST>      optional, order-runner audit (/ingest) only: Ed25519 public key (base64 raw) per host; a dash in the host name becomes _ (host-1 -> PUBKEY_HOST_1)
 # Secret (Settings > Variables > Encrypt):
 #   GITHUB_TOKEN       fine-grained, Contents read-only on DEFAULT_REPO (audit V4/V5)
+#   GITHUB_TOKEN_<OWNER>  optional, one per other repo owner (a fine-grained token covers one owner);
+#                      owner upper-cased, other characters as _ (acme-lab -> GITHUB_TOKEN_ACME_LAB)

@@ -21,15 +21,23 @@ export function rateLimitUntil(r, now) {
   return Math.min(Math.max(until, now + 60 * 1000), now + GH_PAUSE_MAX_MS);
 }
 
+// One read-only token per repo owner. A fine-grained token covers a single owner (one user or one
+// organization), so a voucher in another owner's repo needs its own token: GITHUB_TOKEN_<OWNER>, the owner
+// in upper case with every other character as "_" (repo acme-lab/notes -> GITHUB_TOKEN_ACME_LAB).
+// GITHUB_TOKEN is used for any owner that has no token of its own.
+export const ownerTokenName = (repo) => 'GITHUB_TOKEN_' + String(repo).split('/')[0].toUpperCase().replace(/[^A-Z0-9]/g, '_');
+export const tokenFor = (env, repo) => env[ownerTokenName(repo)] || env.GITHUB_TOKEN || '';
+
 export async function ghFile(env, repo, path, ref, run = newGhRun()) {
-  if (!env.GITHUB_TOKEN) return { error: 'no-token' };
+  const token = tokenFor(env, repo);
+  if (!token) return { error: 'no-token' };
   if (run.rateLimited) return { error: `github rate limited until ${nowIso(run.rateLimited)}`, rateLimited: run.rateLimited };
   const key = `${repo}/${ref || ''}/${path}`;
   if (run.memo.has(key)) return run.memo.get(key);
   const url = `https://api.github.com/repos/${repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}` +
     (ref ? `?ref=${encodeURIComponent(ref)}` : '');
   const headers = {
-    authorization: `Bearer ${env.GITHUB_TOKEN}`, accept: 'application/vnd.github.raw+json',
+    authorization: `Bearer ${token}`, accept: 'application/vnd.github.raw+json',
     'user-agent': 'order-audit-ledger', 'x-github-api-version': '2022-11-28' };
   let r = null, lastErr = '';
   for (let i = 0; i <= GH_RETRY_MS.length; i++) {

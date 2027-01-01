@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import worker from '../src/index.js';
 import { stable, stampCanonical } from '../src/ledger-base.js';
+import { ghFile, ownerTokenName, tokenFor } from '../src/github.js';
 
 const here = new URL('..', import.meta.url);
 const subtle = crypto.subtle;
@@ -47,12 +48,15 @@ async function accessJwt(email = EMAIL) {
   const sig = await subtle.sign('RSASSA-PKCS1-v1_5', rsa.privateKey, new TextEncoder().encode(`${h}.${p}`));
   return `${h}.${p}.${b64u(sig)}`;
 }
+const ghOther = []; // authorization headers sent to other-lab/notes
 const repoFiles = new Map(); // `${path}@${ref||'HEAD'}` -> string
 let ghCalls = 0;
 const ghFaults = []; // queued fake GitHub failures: a function returning a Response, or 'throw'
 globalThis.fetch = async (url, init) => {
   url = String(url);
   if (url === `${ACCESS_TEAM}/cdn-cgi/access/certs`) return new Response(JSON.stringify({ keys: [jwk] }));
+  const o = url.match(/^https:\/\/api\.github\.com\/repos\/other-lab\/notes\/contents\/([^?]+)(?:\?ref=(.+))?$/);
+  if (o) { ghOther.push(init.headers.authorization); return new Response('nf', { status: 404 }); }
   const m = url.match(/^https:\/\/api\.github\.com\/repos\/example\/repo\/contents\/([^?]+)(?:\?ref=(.+))?$/);
   if (m) {
     ghCalls++;
@@ -765,6 +769,28 @@ async function reaudit2(no) { const at0 = JSON.stringify(auditOf(no));
   assert.deepEqual(Object.keys(row).sort(), ['at_ms', 'fails', 'key', 'manual', 'sha256', 'size']); assert.ok(!JSON.stringify(row).includes('no match here'));
   assert.match(JSON.parse(env.DB.raw.prepare('SELECT audit FROM vouchers WHERE no=?').get(t.no).audit).problems[0], /does not contain "needle"/);
   ok('verdict cache: an output at a commit is read once, no file content is kept, the voucher file is read every audit'); }
+
+// one token per repo owner
+{ assert.equal(ownerTokenName('other-lab/notes'), 'GITHUB_TOKEN_OTHER_LAB');
+  assert.equal(ownerTokenName('example/repo'), 'GITHUB_TOKEN_EXAMPLE');
+  const e = { GITHUB_TOKEN: 'ghtest' };
+  assert.equal(tokenFor(e, 'other-lab/notes'), 'ghtest', 'falls back to GITHUB_TOKEN');
+  e.GITHUB_TOKEN_OTHER_LAB = 'ghother';
+  assert.equal(tokenFor(e, 'other-lab/notes'), 'ghother'); assert.equal(tokenFor(e, 'example/repo'), 'ghtest');
+  assert.deepEqual(await ghFile({}, 'other-lab/notes', 'a.md'), { error: 'no-token' });
+  ghOther.length = 0;
+  await ghFile(e, 'other-lab/notes', 'a.md');
+  assert.deepEqual(ghOther, ['Bearer ghother']);
+  ok('one read-only token per repo owner, GITHUB_TOKEN for the rest'); }
+{ const t = await tool('issue_voucher', { subject: 'other owner', body: 'x', route: [{ agent: 'writer@host1' }], repo: 'other-lab/notes', accept: { 1: [{ type: 'exists' }] } });
+  const [, c] = await agent('writer@host1', 'claim', { no: t.no }); assert.equal(c.repo, 'other-lab/notes');
+  ghOther.length = 0; env.GITHUB_TOKEN_OTHER_LAB = 'ghother';
+  const o = { path: 'out/other.md', commit: '2222222aaa', text: 'x' };
+  await stamp('writer@host1', c, { output: o });
+  await cron();
+  delete env.GITHUB_TOKEN_OTHER_LAB;
+  assert.ok(ghOther.length >= 1 && ghOther.every((h) => h === 'Bearer ghother'), 'audit used the owner token');
+  ok('audit of a voucher in another owner\'s repo uses that owner\'s token'); }
 
 // disabled agent, old endpoints untouched
 { await tool('set_agent_enabled', { id: 'reviewer@host2', enabled: false }); const [st] = await agent('reviewer@host2', 'inbox'); assert.equal(st, 403); ok('disabled agent refused'); }

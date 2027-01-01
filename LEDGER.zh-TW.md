@@ -59,7 +59,7 @@ sig = base64(Ed25519(canonical))
 
 ## 4. 傳票檔規則
 
-- 位置：`<repo>/<path>`（repo 預設是 Worker 變數 `DEFAULT_REPO`，路徑 `vouchers/YYYY-MM/V-YYYYMMDD-NNNNN.md`）。
+- 位置：`<repo>/<path>`（repo 預設是 Worker 變數 `DEFAULT_REPO`，路徑 `vouchers/YYYY-MM/V-YYYYMMDD-NNNNN.md`）。傳票檔和它的產出放在同一個 repo。稽核用該 repo 擁有者的 `GITHUB_TOKEN_<OWNER>` 讀取，沒有就用 `GITHUB_TOKEN`。
 - 表頭與內容（戳記表標題 `## Stamps` 以上）不能改；戳記表只能在最後加 `line_md`，不能改前面的行。
 - 一次只有輪到的那一站能寫，不會有兩個 agent 同時改。
 

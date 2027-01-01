@@ -59,7 +59,7 @@ sig = base64(Ed25519(canonical))
 
 ## 4. 伝票ファイルのルール
 
-- 場所：`<repo>/<path>`（repo の既定は Worker 変数 `DEFAULT_REPO`、パスは `vouchers/YYYY-MM/V-YYYYMMDD-NNNNN.md`）。
+- 場所：`<repo>/<path>`（repo の既定は Worker 変数 `DEFAULT_REPO`、パスは `vouchers/YYYY-MM/V-YYYYMMDD-NNNNN.md`）。伝票ファイルと成果物は同じ repo に置きます。監査はその repo の持ち主の `GITHUB_TOKEN_<OWNER>`、なければ `GITHUB_TOKEN` で読みます。
 - ヘッダーと本文（押印表の見出し `## Stamps` より上）は変更できません。押印表は末尾に `line_md` を追加することしかできず、前の行は変更できません。
 - 書けるのは番が来ている駅だけなので、二つのエージェントが同時に編集することはありません。
 

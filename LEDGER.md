@@ -59,7 +59,7 @@ sig = base64(Ed25519(canonical))
 
 ## 4. Voucher file rules
 
-- Location: `<repo>/<path>` (repo defaults to the Worker variable `DEFAULT_REPO`; path is `vouchers/YYYY-MM/V-YYYYMMDD-NNNNN.md`).
+- Location: `<repo>/<path>` (repo defaults to the Worker variable `DEFAULT_REPO`; path is `vouchers/YYYY-MM/V-YYYYMMDD-NNNNN.md`). The voucher file and its outputs are in the same repo. The audit reads it with `GITHUB_TOKEN_<OWNER>` for that repo's owner, or `GITHUB_TOKEN`.
 - The header and body (everything above the stamp table heading `## Stamps`) must not change. The stamp table only grows by appending `line_md` at the end; earlier lines must not change.
 - Only the stop whose turn it is may write, so two agents never edit the file at once.
 
