@@ -5,13 +5,14 @@ import { configure, json } from './core.js';
 import { ledgerRoute } from './http.js';
 import { upgradeSchema } from './ledger-base.js';
 import { ingest, reconcile, summary } from './orders.js';
+import { LEDGER_VERSION } from './version.js';
 
 export default {
   async fetch(req, env) {
     configure(env);
     await upgradeSchema(env);
     const url = new URL(req.url);
-    if (url.pathname === '/health' && req.method === 'GET') return new Response('ok\n');
+    if (url.pathname === '/health' && req.method === 'GET') return new Response(`ok ${LEDGER_VERSION}\n`);
     if (url.pathname === '/ingest' && req.method === 'POST') return ingest(req, env);
     if (url.pathname === '/summary' && req.method === 'GET') {
       if (!(await verifyAccess(req, env))) return json({ error: 'Cloudflare Access sign-in required', reason: 'access_denied' }, 403);

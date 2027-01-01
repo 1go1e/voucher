@@ -1,6 +1,7 @@
 import { listVouchers, registerAgent, setAgentEnabled, voidVoucher, voucherStatus } from './admin.js';
 import { usageReport } from './audit.js';
 import { LEDGER_NAME, json, reasonOf } from './core.js';
+import { LEDGER_VERSION } from './version.js';
 import { adminReassign, confGet, deputyReview, setDeputy, setTemplate, touchAdmin } from './deputy.js';
 import { issueVoucher } from './issue.js';
 import { localIso } from './ledger-base.js';
@@ -81,7 +82,7 @@ export async function mcpHandle(req, env, email, now) {
     const fail = (code, message) => ({ jsonrpc: '2.0', id: m.id, error: { code, message } });
     if (m.method === 'initialize') {
       return reply({ protocolVersion: m.params?.protocolVersion || '2025-06-18', capabilities: { tools: {} },
-        serverInfo: { name: LEDGER_NAME, version: '2.9.1' },
+        serverInfo: { name: LEDGER_NAME, version: LEDGER_VERSION },
         instructions: 'Voucher ledger: issue, inspect and void vouchers, register agent public keys. It only keeps records and never runs any work.' });
     }
     if (m.method === 'ping') return reply({});

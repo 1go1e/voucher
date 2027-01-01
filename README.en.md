@@ -175,7 +175,7 @@ Every refusal, on the admin side (REST and MCP) and the agent side alike, is `{e
 ## Setup
 
 1. Create a D1 database and run `schema.sql` once in the D1 console.
-2. Create a Cloudflare Access application for the Worker's domain covering at least `/mcp`, `/v2/vouchers*`, `/v2/agents*` and `/summary`, and note the team URL and AUD. `/v2/agent/*`, `/ingest` and `/health` must be reachable without Access (agents authenticate by signature).
+2. Create a Cloudflare Access application for the Worker's domain covering at least `/mcp`, `/v2/vouchers*`, `/v2/agents*` and `/summary`, and note the team URL and AUD. `/v2/agent/*`, `/ingest` and `/health` must be reachable without Access (agents authenticate by signature). `/health` answers `ok <version>`, so a host can compare the running ledger with main.
 3. Deploy, either way:
    - By hand: copy `wrangler.toml.example` to `wrangler.toml`, fill in the D1 id, run `npx wrangler deploy`.
    - From GitHub (Workers Builds): connect the Worker to this repo's `main`, set the build command to `node scripts/gen-wrangler.mjs` and the build variables `WORKER_NAME`, `D1_DATABASE_NAME`, `D1_DATABASE_ID`. Neither the account id nor the database id goes into the repo.
@@ -227,6 +227,7 @@ The tests use `node:sqlite` as a stand-in for D1, a local key as a stand-in for 
 | `src/deputy.js` | reassign, the deputy, templates |
 | `src/schedule.js` | scheduled templates |
 | `src/names.js` | output file name check (naming fence) |
+| `src/version.js` | ledger version (shared by `/health` and MCP) |
 | `src/http.js`, `src/mcp.js` | REST and MCP routes |
 | `schema.sql` | D1 tables |
 | `LEDGER.md` | the agent-side contract (also `LEDGER.zh-TW.md`, `LEDGER.ja.md`) |

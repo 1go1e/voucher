@@ -175,7 +175,7 @@ stateDiagram-v2
 ## 架設
 
 1. 建一個 D1 資料庫，在 D1 console 跑一次 `schema.sql`。
-2. 為 Worker 的網域建一個 Cloudflare Access 應用程式，至少涵蓋 `/mcp`、`/v2/vouchers*`、`/v2/agents*`、`/summary`，記下 team URL 和 AUD。`/v2/agent/*`、`/ingest`、`/health` 必須不經 Access 就能連到（agent 靠簽章驗證）。
+2. 為 Worker 的網域建一個 Cloudflare Access 應用程式，至少涵蓋 `/mcp`、`/v2/vouchers*`、`/v2/agents*`、`/summary`，記下 team URL 和 AUD。`/v2/agent/*`、`/ingest`、`/health` 必須不經 Access 就能連到（agent 靠簽章驗證）。`/health` 回 `ok <版本>`，可以拿來比對線上的帳本和 main 的版本。
 3. 部署，兩種方式擇一：
    - 手動：把 `wrangler.toml.example` 複製成 `wrangler.toml`，填 D1 id，跑 `npx wrangler deploy`。
    - 從 GitHub（Workers Builds）：把 Worker 接到這個 repo 的 `main`，build command 設成 `node scripts/gen-wrangler.mjs`，build 變數設 `WORKER_NAME`、`D1_DATABASE_NAME`、`D1_DATABASE_ID`。帳號 id 和資料庫 id 都不會進 repo。
@@ -227,6 +227,7 @@ npm test
 | `src/deputy.js` | 改派、代理、範本 |
 | `src/schedule.js` | 範本定時開單 |
 | `src/names.js` | 產出檔名檢查（檔名柵欄） |
+| `src/version.js` | 帳本版本（`/health`、MCP 共用） |
 | `src/http.js`、`src/mcp.js` | REST 與 MCP 路由 |
 | `schema.sql` | D1 資料表 |
 | `LEDGER.md` | agent 端合約（另有 `LEDGER.zh-TW.md`、`LEDGER.ja.md`） |
