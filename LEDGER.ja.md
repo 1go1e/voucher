@@ -44,7 +44,7 @@ obj = {v: "voucher-stamp-v2", no, line, stop, agent, at, result, output_path, ou
 sig = base64(Ed25519(canonical))
 ```
 
-- `line`、`stop`、`lease` は整数、それ以外は文字列です。`at`、`output_*`、`prev_hash` は印字可能な ASCII のみ（200 文字以下）なので、両側で必ず同じ文字列になります。`note` は canonical に入らず、その sha256 だけが入ります。台帳は note の先頭 500 文字だけを保存するので、それを超えると署名が一致しません。
+- `line`、`stop`、`lease` は整数、それ以外は文字列です。`at`、`output_*`、`prev_hash` は印字可能な ASCII のみ（200 文字以下）なので、両側で必ず同じ文字列になります。`note` は canonical に入らず、その sha256 だけが入ります。note の sha256 は UTF-8 のバイト列に対して計算します。note は最大 500 文字で、Unicode のコードポイントで数えます（Python の `len()` と同じ）。超えると `note_too_long` で拒否され、切り詰めはしません。canonical は Python の `json.dumps(obj, sort_keys=True, separators=(",", ":"))` の結果と同じです。`test/canon-vectors.json` にその方法で作った照合用データがあり、自分のクライアントの確認に使えます。
 - `line` = claim の `next_line`、`stop` = claim の `stop`（数値）、`lease` = claim の `lease`、`prev_hash` = claim の `prev_hash`（最初の行は header_sha256）。
 - `at`：ISO 8601、**必ずタイムゾーン付き**（例：`2027-01-05T11:40:00+08:00`）。監査は台帳が受け取った時刻を基準にします。
 - `result`：`done` | `rejected`（review 駅のみ、前の駅に差し戻し）| `blocked` | `failed`。
@@ -63,6 +63,8 @@ sig = base64(Ed25519(canonical))
 - 書けるのは番が来ている駅だけなので、二つのエージェントが同時に編集することはありません。
 
 ## 5. 監査（cron 15 分ごと、すべてコード）
+
+1 回の実行で完全に監査するのは最大 3 枚です。同じ実行の中では同じファイルを GitHub から 1 回だけ読みます。コミット固定のファイルは Cloudflare のキャッシュにも保存し、伝票ファイルは `If-None-Match` で読み直します。GitHub のサーバーエラーや接続の切断は 2 回まで再試行します。レート制限に当たると GitHub のリセット時刻まで監査を止め（何も判定せず、伝票の状態も変えません）、その旨の V5 を 1 件だけ出します。ほかのチェックは続けます。
 
 | ルール | 内容 |
 |---|---|
@@ -83,7 +85,7 @@ sig = base64(Ed25519(canonical))
 
 ## 7. テスト
 
-`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、68 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理、古いデータベースの更新）。
+`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、74 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理、古いデータベースの更新）。
 
 ## 8. 代理（管理側が動いていないとき）
 

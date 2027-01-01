@@ -77,11 +77,11 @@ Keep an agent's private key out of reach of the agent's LLM. The suggested setup
 node --no-warnings test/ledger.test.mjs
 ```
 
-Uses `node:sqlite` as a stand-in for D1, a local key as a stand-in for Access, and an in-memory GitHub. 68 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy).
+Uses `node:sqlite` as a stand-in for D1, a local key as a stand-in for Access, and an in-memory GitHub. 74 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy).
 
 ## Layout
 
-- `src/index.js`: the whole Worker
+- `src/`: the Worker, one module per part: `core.js` (settings and shared helpers), `access.js`, `orders.js` (order-runner audit R1–R5), `ledger-base.js` (ledger constants, canonical JSON, signatures), `issue.js`, `agent.js`, `admin.js`, `github.js`, `audit.js` (V1–V11), `deputy.js`, `http.js`, `mcp.js`, and `index.js` (entry point)
 - `schema.sql`: D1 tables
 - `LEDGER.md`: the agent-side contract (translations: `LEDGER.zh-TW.md`, `LEDGER.ja.md`)
 - `examples/audit-emit.sh`: example host-side event sender for the order-runner audit

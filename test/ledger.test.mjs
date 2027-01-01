@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import worker from '../src/index.js';
+import { stable, stampCanonical } from '../src/ledger-base.js';
 
 const here = new URL('..', import.meta.url);
 const subtle = crypto.subtle;
@@ -48,12 +49,14 @@ async function accessJwt(email = EMAIL) {
 }
 const repoFiles = new Map(); // `${path}@${ref||'HEAD'}` -> string
 let ghCalls = 0;
+const ghFaults = []; // queued fake GitHub failures: a function returning a Response, or 'throw'
 globalThis.fetch = async (url, init) => {
   url = String(url);
   if (url === `${ACCESS_TEAM}/cdn-cgi/access/certs`) return new Response(JSON.stringify({ keys: [jwk] }));
   const m = url.match(/^https:\/\/api\.github\.com\/repos\/example\/repo\/contents\/([^?]+)(?:\?ref=(.+))?$/);
   if (m) {
     ghCalls++;
+    if (ghFaults.length) { const f = ghFaults.shift(); if (f === 'throw') throw new Error('socket hang up'); return f(); }
     assert.equal(init.headers.authorization, 'Bearer ghtest');
     const key = `${decodeURIComponent(m[1])}@${m[2] ? decodeURIComponent(m[2]) : 'HEAD'}`;
     return repoFiles.has(key) ? new Response(repoFiles.get(key)) : new Response('nf', { status: 404 });
@@ -562,6 +565,111 @@ async function reaudit2(no) { const at0 = JSON.stringify(auditOf(no));
   assert.ok(['priority', 'standby_until_ms', 'standby_reason'].every((c) => cols.includes(c)));
   assert.ok(old.raw.prepare("SELECT name FROM sqlite_master WHERE name='deputy_log'").get());
   await worker.fetch(new Request(BASE + '/health'), { ...env, DB: makeD1() }); ok('old ledger gets the new columns; a fresh one is left alone'); }
+
+// every door the deputy key could knock on, tried in turn
+{ const OPS = ['alerts', 'note', 'resume', 'reassign', 'issue_template', 'no-such-op'];
+  const someNo = (await tool('list_vouchers', {})).vouchers[0].no;
+  const full = (op) => ({ op, reason: 'test', no: someNo, key: 'V8:host1:' + someNo, to: 'writer@host1', template: 'nope' });
+  await tool('set_deputy', { agent: null });
+  for (const op of OPS) {
+    assert.equal((await agent('deputy@host2', 'deputy', full(op)))[0], 403, `no deputy set: ${op}`);
+    assert.equal((await agent('writer@host1', 'deputy', full(op)))[0], 403, `plain agent: ${op}`);
+    assert.equal((await agent('executor@host1', 'deputy', full(op)))[0], 403, `executor: ${op}`);
+  }
+  await tool('set_deputy', { agent: 'deputy@host2' });
+  await tool('list_vouchers', {}); // an admin call: deputy mode is off now
+  for (const op of OPS) {
+    const [st, r] = await agent('deputy@host2', 'deputy', full(op));
+    if (op === 'alerts') { assert.equal(st, 200); assert.equal(r.active, false); } else assert.equal(st, 409, `inactive deputy: ${op}`);
+    assert.equal((await agent('writer@host1', 'deputy', full(op), { signAs: 'deputy@host2' }))[0], 403, `deputy key signing as another agent: ${op}`);
+  }
+  // admin routes need Access whatever agent key is presented
+  const signedNoAccess = async (path, method, body) => {
+    const ts = String(Math.floor(clock / 1000)), b = body ? JSON.stringify(body) : '';
+    const sig = await sign('deputy@host2', `deputy@host2\n${ts}\n${method} ${path}\n${b}`);
+    return (await worker.fetch(new Request(BASE + path, { method, headers: { 'X-Ledger-Agent': 'deputy@host2', 'X-Ledger-TS': ts, 'X-Ledger-Sig': sig }, body: body ? b : undefined }), env)).status;
+  };
+  for (const [path, method, body] of [['/v2/vouchers', 'POST', { subject: 'x', body: 'x', route: [{ agent: 'writer@host1' }] }], ['/v2/vouchers', 'GET'],
+    [`/v2/vouchers/${someNo}`, 'GET'], [`/v2/vouchers/${someNo}/void`, 'POST', { reason: 'x' }], [`/v2/vouchers/${someNo}/reassign`, 'POST', { to: 'writer@host1', reason: 'x' }],
+    ['/v2/agents', 'POST', { id: 'evil@host2', pubkey: 'x' }], ['/v2/agents', 'GET'], ['/mcp', 'POST', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'set_deputy', arguments: { agent: null } } }], ['/summary', 'GET']]) {
+    assert.equal(await signedNoAccess(path, method, body), 403, `${method} ${path}`);
+  }
+  assert.equal((await tool('list_agents', {})).agents.some((x) => x.id === 'evil@host2'), false);
+  await tool('set_deputy', { agent: null });
+  ok('deputy door check: every op refused to non-deputies, executors and a borrowed key; nothing but alerts while inactive; no admin route without Access'); }
+
+// canonical JSON against vectors made by Python (json.dumps, sort_keys=True, separators=(',', ':')), as agents sign
+{ const vec = JSON.parse(readFileSync(new URL('test/canon-vectors.json', here), 'utf8'));
+  for (const k of ['zh', 'emoji', 'ctrl', 'empty']) {
+    const c = vec[k];
+    assert.equal(await sha(c.note), c.fields.note_sha256, `${k}: note sha256 (UTF-8 bytes)`);
+    const js = stampCanonical(c.fields);
+    assert.equal(js, c.canonical, `${k}: stamp canonical`); assert.equal(await sha(js), c.sha256);
+  }
+  const h = vec.header;
+  assert.equal(stable(h.fields), h.stable, 'header: stable JSON equals Python ensure_ascii=False');
+  assert.equal(await sha(stable(h.fields)), h.sha256);
+  ok('canonical JSON matches Python for Chinese, emoji, control characters, U+2028, null, false, 2^53-1 and keys 1/10/2'); }
+{ const emoji = '🧪'.repeat(500); // 500 code points, 1000 UTF-16 units
+  let { c } = await oneStop('long note ok', { 1: [{ type: 'manual', text: 'x' }] });
+  let [st] = await stamp('writer@host1', c, { note: emoji }); assert.equal(st, 200);
+  ({ c } = await oneStop('long note refused', { 1: [{ type: 'manual', text: 'x' }] }));
+  const [st2, r2] = await stamp('writer@host1', c, { note: emoji + '。' }); assert.equal(st2, 400); assert.equal(r2.reason, 'note_too_long'); assert.match(r2.error, /501 characters/);
+  ok('a 500-emoji note is stamped whole; 501 characters is refused by name, never cut'); }
+
+// GitHub: retries, one read per file per run, and a rate limit pauses audits
+{ const { t, c } = await oneStop('github retry', { 1: [{ type: 'exists' }] });
+  const o = { path: 'out/gh.md', commit: '7777777aaa', text: 'fine' }; repoFiles.set(`${o.path}@${o.commit}`, o.text);
+  const [, R] = await stamp('writer@host1', c, { output: o });
+  repoFiles.set(`${t.path}@HEAD`, c.skeleton + R.line_md + '\n');
+  ghFaults.push(() => new Response('bad gateway', { status: 502 }), 'throw');
+  const before = ghCalls; await cron();
+  assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(t.no).state, 'closed');
+  assert.equal(ghFaults.length, 0); assert.ok(ghCalls - before >= 4); ok('a 502 and a dropped connection are retried; the audit still closes the voucher'); }
+{ const { t, c } = await oneStop('github rate limit', { 1: [{ type: 'exists' }] });
+  const o = { path: 'out/rl.md', commit: '8888888aaa', text: 'fine' }; repoFiles.set(`${o.path}@${o.commit}`, o.text);
+  const [, R] = await stamp('writer@host1', c, { output: o });
+  repoFiles.set(`${t.path}@HEAD`, c.skeleton + R.line_md + '\n');
+  const reset = Math.floor(clock / 1000) + 1200;
+  ghFaults.push(() => new Response('limit', { status: 403, headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(reset) } }));
+  let before = ghCalls; await cron();
+  assert.equal(ghCalls - before, 1); assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(t.no).state, 'returned');
+  assert.ok(openAlert('V5') && /rate limit until/.test(openAlert('V5').message));
+  assert.equal(env.DB.raw.prepare("SELECT n FROM ledger_seq WHERE k='github_pause_until'").get().n, reset * 1000);
+  clock += 10 * 60 * 1000; before = ghCalls; await cron(); assert.equal(ghCalls - before, 0);
+  clock += 15 * 60 * 1000; await cron();
+  assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(t.no).state, 'closed');
+  assert.ok(!alerts().some((a) => a.rule === 'V5' && /rate limit/.test(a.message) && a.resolved_ms === null));
+  ok('a rate limit pauses audits until the reset, leaves the voucher as it is, then resumes'); }
+{ // with the Cloudflare cache: a file at a commit is read from GitHub once; the default-branch file is revalidated with its ETag
+  const store = new Map(); const seen = [];
+  globalThis.caches = { default: {
+    match: async (req) => { const r = store.get(req.url); return r ? r.clone() : undefined; },
+    put: async (req, res) => { store.set(req.url, res.clone()); } } };
+  const { t, c } = await oneStop('github cache', { 1: [{ type: 'contains', text: 'needle' }] });
+  const o = { path: 'out/cache.md', commit: '9999999aaa', text: 'no match here' }; repoFiles.set(`${o.path}@${o.commit}`, o.text);
+  const [, R] = await stamp('writer@host1', c, { output: o });
+  const vtext = c.skeleton + R.line_md + '\n';
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes('cache.md') || u.includes(t.no)) seen.push([u.includes('ref=') ? 'commit' : 'head', init.headers['if-none-match'] || null]);
+    if (u.includes(t.no)) {
+      {
+        if (init.headers['if-none-match'] === '"v1"') return new Response(null, { status: 304, headers: { etag: '"v1"' } });
+        return new Response(vtext, { headers: { etag: '"v1"' } });
+      }
+    }
+    return realFetch(url, init);
+  };
+  await cron(); assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(t.no).state, 'audit_failed');
+  for (let i = 0; i < 12 && !seen.some(([k, tag]) => k === 'head' && tag); i++) { clock += 15 * 60 * 1000; await cron(); }
+  const mine = seen;
+  globalThis.fetch = realFetch; delete globalThis.caches;
+  assert.equal(JSON.parse(env.DB.raw.prepare('SELECT audit FROM vouchers WHERE no=?').get(t.no).audit).problems.length, 1);
+  assert.ok(mine.some(([k, tag]) => k === 'head' && tag === '"v1"'), 'second run revalidates the voucher file');
+  assert.equal(mine.filter(([k]) => k === 'commit').length, 1, 'the output at a commit is fetched once');
+  ok('cache: commit files kept, the voucher file revalidated with If-None-Match'); }
 
 // disabled agent, old endpoints untouched
 { await tool('set_agent_enabled', { id: 'reviewer@host2', enabled: false }); const [st] = await agent('reviewer@host2', 'inbox'); assert.equal(st, 403); ok('disabled agent refused'); }

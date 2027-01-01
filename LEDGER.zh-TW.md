@@ -44,7 +44,7 @@ obj = {v: "voucher-stamp-v2", no, line, stop, agent, at, result, output_path, ou
 sig = base64(Ed25519(canonical))
 ```
 
-- `line`、`stop`、`lease` 是整數，其他是字串。`at`、`output_*`、`prev_hash` 只能是可列印 ASCII（≤200 字元），所以兩邊算出來一定一樣。`note` 不進 canonical，只放它的 sha256；帳本只收 note 前 500 字元，超過會簽章不符。
+- `line`、`stop`、`lease` 是整數，其他是字串。`at`、`output_*`、`prev_hash` 只能是可列印 ASCII（≤200 字元），所以兩邊算出來一定一樣。`note` 不進 canonical，只放它的 sha256；note 的 sha256 是對 UTF-8 位元組算的。note 最多 500 字元，以 Unicode code point 計（和 Python 的 `len()` 一樣）；超過會回 `note_too_long` 拒收，不會截斷。canonical 就是 Python `json.dumps(obj, sort_keys=True, separators=(",", ":"))` 的結果；`test/canon-vectors.json` 有用這個方式產生的對照資料，可以拿來驗自己的 client。
 - `line` = claim 回的 `next_line`；`stop` = claim 回的 `stop`（數字）；`lease` = claim 回的 `lease`；`prev_hash` = claim 回的 `prev_hash`（第一行是 header_sha256）。
 - `at`：ISO 8601，**一定要帶時區**（例如 `2027-01-05T11:40:00+08:00`）。稽核以帳本收到的時間為準。
 - `result`：`done` | `rejected`（只有 review 站，退回前一站）| `blocked` | `failed`。
@@ -63,6 +63,8 @@ sig = base64(Ed25519(canonical))
 - 一次只有輪到的那一站能寫，不會有兩個 agent 同時改。
 
 ## 5. 稽核（cron 每 15 分，全部是程式）
+
+每輪最多完整稽核 3 張。同一輪裡同一個檔只向 GitHub 讀一次；固定 commit 的檔另外存在 Cloudflare 快取，傳票檔則用 `If-None-Match` 重讀。GitHub 伺服器錯誤或連線中斷會重試兩次。遇到 rate limit 就暫停稽核到 GitHub 的重置時間（不做任何判定，傳票狀態不變），只發一則 V5 說明；其他檢查照常跑。
 
 | 規則 | 內容 |
 |---|---|
@@ -83,7 +85,7 @@ sig = base64(Ed25519(canonical))
 
 ## 7. 測試
 
-`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，68 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理、舊資料庫升級）。
+`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，74 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理、舊資料庫升級）。
 
 ## 8. 代理（管理端沒動靜時）
 

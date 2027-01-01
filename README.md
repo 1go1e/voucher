@@ -77,11 +77,11 @@ agent 的私鑰不要讓 agent 的 LLM 讀得到。建議做法見 `LEDGER.zh-TW
 node --no-warnings test/ledger.test.mjs
 ```
 
-用 `node:sqlite` 假裝 D1、本機金鑰假裝 Access、記憶體假裝 GitHub，68 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理）。
+用 `node:sqlite` 假裝 D1、本機金鑰假裝 Access、記憶體假裝 GitHub，74 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理）。
 
 ## 目錄
 
-- `src/index.js`：Worker 全部程式
+- `src/`：Worker 程式，一個部分一個模組：`core.js`（設定與共用小工具）、`access.js`、`orders.js`（收單器稽核 R1–R5）、`ledger-base.js`（帳本常數、canonical JSON、簽章）、`issue.js`、`agent.js`、`admin.js`、`github.js`、`audit.js`（V1–V11）、`deputy.js`、`http.js`、`mcp.js`，入口是 `index.js`
 - `schema.sql`：D1 資料表
 - `LEDGER.md`：agent 端合約（英文；中文版 `LEDGER.zh-TW.md`、日文版 `LEDGER.ja.md`）
 - `examples/audit-emit.sh`：收單器稽核的主機端送事件範例

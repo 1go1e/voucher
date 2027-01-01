@@ -77,11 +77,11 @@ stateDiagram-v2
 node --no-warnings test/ledger.test.mjs
 ```
 
-`node:sqlite` で D1 を、ローカル鍵で Access を、メモリ上で GitHub を代用し、68 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理）。
+`node:sqlite` で D1 を、ローカル鍵で Access を、メモリ上で GitHub を代用し、74 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理）。
 
 ## 構成
 
-- `src/index.js`：Worker の全コード
+- `src/`：Worker のコード。部分ごとに 1 モジュール：`core.js`（設定と共通ヘルパー）、`access.js`、`orders.js`（注文ランナー監査 R1–R5）、`ledger-base.js`（台帳の定数、canonical JSON、署名）、`issue.js`、`agent.js`、`admin.js`、`github.js`、`audit.js`（V1–V11）、`deputy.js`、`http.js`、`mcp.js`、入口は `index.js`
 - `schema.sql`：D1 のテーブル
 - `LEDGER.md`：エージェント側の契約（英語。日本語版 `LEDGER.ja.md`、繁体字中国語版 `LEDGER.zh-TW.md`）
 - `examples/audit-emit.sh`：受注処理監査のホスト側イベント送信の例

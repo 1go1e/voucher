@@ -44,7 +44,7 @@ obj = {v: "voucher-stamp-v2", no, line, stop, agent, at, result, output_path, ou
 sig = base64(Ed25519(canonical))
 ```
 
-- `line`, `stop` and `lease` are integers; the rest are strings. `at`, `output_*` and `prev_hash` must be printable ASCII (≤200 characters), so both sides always compute the same string. `note` is not in the canonical form, only its sha256; the ledger keeps only the first 500 characters of the note, so a longer note fails the signature check.
+- `line`, `stop` and `lease` are integers; the rest are strings. `at`, `output_*` and `prev_hash` must be printable ASCII (≤200 characters), so both sides always compute the same string. `note` is not in the canonical form, only its sha256; the note's sha256 is over its UTF-8 bytes. A note may be at most 500 characters, counted as Unicode code points (what Python's `len()` counts); a longer one is refused with `note_too_long`, never cut. The canonical form is what Python's `json.dumps(obj, sort_keys=True, separators=(",", ":"))` gives; `test/canon-vectors.json` has vectors made that way to check a client against.
 - `line` = `next_line` from claim; `stop` = `stop` from claim (a number); `lease` = `lease` from claim; `prev_hash` = `prev_hash` from claim (for the first line it is header_sha256).
 - `at`: ISO 8601, **always with a time zone** (e.g. `2027-01-05T11:40:00+08:00`). Audits go by the time the ledger received the stamp.
 - `result`: `done` | `rejected` (review stops only; sends it back to the previous stop) | `blocked` | `failed`.
@@ -63,6 +63,8 @@ sig = base64(Ed25519(canonical))
 - Only the stop whose turn it is may write, so two agents never edit the file at once.
 
 ## 5. Audit (cron every 15 minutes, all code)
+
+At most 3 vouchers are fully audited per run. Files are read from GitHub once per run; a file at a commit is also kept in the Cloudflare cache, and the voucher file is re-read with `If-None-Match`. GitHub server errors and dropped connections are retried twice. A rate limit pauses audits (nothing is decided, no voucher changes state) until GitHub's reset time, with one V5 that says so; the other checks keep running.
 
 | rule | checks |
 |---|---|
@@ -83,7 +85,7 @@ Automatic return: when a voucher without side effects has failed its audit for 2
 
 ## 7. Tests
 
-`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 68 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy, upgrading an older database).
+`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 74 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy, upgrading an older database).
 
 ## 8. Deputy (when the admin side is quiet)
 
