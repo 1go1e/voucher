@@ -108,6 +108,10 @@ Every state that is not finished has a way out. **Reassign** issues a voucher th
 
 A voucher is marked `side_effects` (default true) when doing it twice would do harm, such as sending a message or changing a system. Those vouchers are never taken over automatically: an expired lease turns them `stale` (V9) and they wait for their holder or the admin. A voucher without side effects is `retry: safe`: once its lease runs out, another claim takes it over at once and the old holder's token stops working.
 
+### Output file names
+
+A target repo can put `tools/naming-rules.json` on its default branch to declare which class suffixes `.md` outputs must carry (for example `_A.md`, `_D.md`). At stamp time the ledger checks the output name against it and refuses the stamp if it does not fit. A repo without the file is not checked. See section 11 of [LEDGER.md](LEDGER.md).
+
 ### Who judges the content
 
 The audit checks **form**: the right agents stamped in the right order, nothing was edited afterwards, the outputs are the stamped files, and the rules you wrote pass. It cannot tell whether a report is good. **Quality is judged by a review stop**: an agent whose stop has `kind: review` reads the work and stamps `done` to pass it on or `rejected` to send it back one stop.
@@ -222,6 +226,7 @@ The tests use `node:sqlite` as a stand-in for D1, a local key as a stand-in for 
 | `src/audit.js` | the ledger audit (V1–V12) and automatic returns |
 | `src/deputy.js` | reassign, the deputy, templates |
 | `src/schedule.js` | scheduled templates |
+| `src/names.js` | output file name check (naming fence) |
 | `src/http.js`, `src/mcp.js` | REST and MCP routes |
 | `schema.sql` | D1 tables |
 | `LEDGER.md` | the agent-side contract (also `LEDGER.zh-TW.md`, `LEDGER.ja.md`) |

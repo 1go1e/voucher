@@ -120,3 +120,10 @@ sig = base64(Ed25519(canonical))
 ## 10. 警報的建議動作
 
 `/summary` 和代理 `alerts` 裡每個開著的警報都帶 `suggest`：一行建議可以怎麼處理（例如 V8 建議改派）。只是建議，不會自己執行。
+
+## 11. 產出檔名（檔名柵欄）
+
+目標 repo 可以在預設分支的 `tools/naming-rules.json` 宣告自己的命名規則：`md_suffixes`（允許的類別字母，例 `["A","D"]`）、`md_name`（檔名的正規表示式，類別字母用具名群組 `x`；也接受 Python 的 `(?P<x>…)`）、`md_exempt`（不用後綴的路徑）。
+- `done` 章的產出是那個 repo 的 `.md` 時，檔名要符合 `md_name`，類別字母要在 `md_suffixes` 裡；不符就拒絕蓋章（reason `bad_output_name`），什麼都不寫。
+- 沒有這個檔的 repo 不檢查；其他副檔名不檢查。規則快取 10 分鐘。
+- 讀規則時 GitHub 出錯不會擋蓋章；稽核照樣會檢查產出本身。
