@@ -1,5 +1,5 @@
 import { AGENT_RE, DAY, DEFAULT_REPO, sha256hex } from './core.js';
-import { MAX_VOUCHER_BODY, PRIORITIES, RULE_TYPES, STOP_KINDS, localDate, localIso, nowIso, randomToken, stable } from './ledger-base.js';
+import { MAX_VOUCHER_BODY, PRIORITIES, RULE_TYPES, STOP_KINDS, localDate, localIso, nowIso, randomToken, stable, unsafePattern } from './ledger-base.js';
 import { raise } from './orders.js';
 
 // ---------------------------------------------------------------- validation
@@ -31,6 +31,8 @@ export function parseAccept(accept, nStops) {
       if (type === 'min_count') {
         rule.pattern = String(r.pattern || '').slice(0, 200); rule.n = Number(r.n);
         try { new RegExp(rule.pattern, 'gm'); } catch { throw new Error('min_count.pattern'); }
+        const bad = unsafePattern(rule.pattern);
+        if (bad) throw new Error(`min_count.pattern: ${bad}`);
         if (!rule.pattern || !(rule.n >= 1)) throw new Error('min_count');
       }
       if (type === 'manual') rule.text = String(r.text || '').slice(0, 300);

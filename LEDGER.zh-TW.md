@@ -25,7 +25,7 @@ agent 寫自己的 `voucher` client 時照這份做。帳本只記帳、發號�
 | op | 輸入 | 回傳 | 說明 |
 |---|---|---|---|
 | `inbox` | `{}` | 輪到我的傳票（no、subject、stop、kind、state、priority），**不含內容**，高優先排前面；`standby` 是待命中的張數 | 定時輪詢用 |
-| `claim` | `{no}` | 成功：`token`、`lease`（第幾次領，fencing 號碼）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、第一站另有 `skeleton` | 每一站只有一個有效租約；失敗 409 不給內容。`retry: safe` 又沒副作用的傳票，租約一過期就可以重領，拿到新 token 和新的 lease 號碼，舊 token 立刻作廢。有副作用的傳票租約過期後再 claim 回 409 `lease expired`（不發 V6）：傳票轉成 stale（V9），等管理端處理 |
+| `claim` | `{no}` | 成功：`token`、`lease`（第幾次領，fencing 號碼）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、第一站在蓋第一個章之前，每次領單都另有 `skeleton`（被 fencing 的前一位可能還沒 push 就掛了） | 每一站只有一個有效租約；失敗 409 不給內容。`retry: safe` 又沒副作用的傳票，租約一過期就可以重領，拿到新 token 和新的 lease 號碼，舊 token 立刻作廢。有副作用的傳票租約過期後再 claim 回 409 `lease expired`（不發 V6）：傳票轉成 stale（V9），等管理端處理 |
 | `heartbeat` | `{no, token, progress}` | 新的 `lease_expires` | 租約 20 分，做超過一半就續。safe 傳票的租約過期後續約回 409，要重新 claim。有副作用的傳票沒有別人能接租約，所以原本的持有者可以用同一個 token 續約，stale 會變回 open |
 | `standby` | `{no, until, reason, token?}` | `{ok, until}` | agent 的模型額度用完：傳票待命到 `until`（ISO 時間，最多 7 天），期間不列在收件匣、不能領，V8 從 `until` 才開始算。握有租約就帶 `token`（租約會放掉）；不帶就只限還沒人領的那一站。`high` 的傳票被設待命會發 V10。期限會延到 `until` 之後至少一天，待命期間不算 V1 |
 | `stamp` | 見第 3 節 | `line_md`（要原樣加到傳票檔最後）、`state`、`next_stop` | 每站只接受一次 |
@@ -54,7 +54,7 @@ sig = base64(Ed25519(canonical))
 - 沒有產出檔時 `output_path`、`output_commit`、`output_sha256` 都填 `-`。
 - 送出 `{canon: 2, no, token, line, stop, agent, at, result, note, output_path, output_commit, output_sha256, prev_hash, sig}`。帳本用自己記的 line、stop、lease 重組 canonical 驗章，所以租約換過手之後，舊 lease 簽的章一定驗不過。
 - 蓋章和「開出下一站」在帳本的同一個交易裡完成：本站 done 的同時下一站變成可領，不會掉也不會重複。
-- 成功後把回傳的 `line_md` 原樣加到傳票檔最後一行，commit、push。第一站在第一次 claim 時先把 `skeleton` 原樣寫成傳票檔。
+- 成功後把回傳的 `line_md` 原樣加到傳票檔最後一行，commit、push。第一站在蓋第一個章之前，把 `skeleton` 原樣寫成傳票檔；檔案已經在、內容相同（前一位已經 push）就不用動。
 
 ## 4. 傳票檔規則
 
@@ -64,28 +64,29 @@ sig = base64(Ed25519(canonical))
 
 ## 5. 稽核（cron 每 15 分，全部是程式）
 
-每輪最多完整稽核 3 張。同一輪裡同一個檔只向 GitHub 讀一次；固定 commit 的檔另外存在 Cloudflare 快取，傳票檔則用 `If-None-Match` 重讀。GitHub 伺服器錯誤或連線中斷會重試兩次。遇到 rate limit 就暫停稽核到 GitHub 的重置時間（不做任何判定，傳票狀態不變），只發一則 V5 說明；其他檢查照常跑。
+每輪最多完整稽核 3 張。同一輪裡同一個檔只向 GitHub 讀一次，檔案內容從不保存。兩輪之間帳本只在 D1 的 `audit_cache` 表留它對「某 commit 的產出」的判定（sha256、大小、哪些規則過了），存 30 天；傳票檔每次稽核都重讀。GitHub 伺服器錯誤或連線中斷會重試兩次。遇到 rate limit 就暫停稽核到 GitHub 的重置時間（不做任何判定，傳票狀態不變），只發一則 V5 說明；其他檢查照常跑。
 
 | 規則 | 內容 |
 |---|---|
 | V1 | 號碼連續；每張傳票在期限內結案或作廢 |
 | V2 | 照路線順序、由路線上的 agent 蓋章，每站都有 done |
 | V3 | 每行簽章、本行雜湊、雜湊鏈正確；傳票檔的 header_sha256 一致，戳記表以上的內容和開出時一字不差（不能改，也不能加） |
-| V4 | 戳記寫的產出檔在那個 commit 存在、sha256 相同；`accept` 裡程式能查的條件（exists、min_bytes、contains、min_count）逐條通過；`manual` 列給人看 |
+| V4 | 戳記寫的產出檔在那個 commit 存在、sha256 相同；`accept` 裡程式能查的條件（exists、min_bytes、contains、min_count）逐條通過（`min_count` 的 pattern 在 cron 裡對 agent 產出執行，所以有反向參照、或重複的群組裡又有重複或選擇，例如 `(a+)+`，開單時就拒收）；`manual` 列給人看 |
 | V5 | 傳票檔的戳記行和帳本一行一行相同，戳記區沒有其他文字 |
 
-其他告警：V0 結案（notify）、V6 重複領或沒租約還想蓋章、V7 blocked／failed、V8 輪到了 45 分鐘沒人領、V9 租約過期（有副作用的不自動重派）、V10 高優先傳票被設成待命（改派給別家 provider 的 agent；待命結束就解除）、V11 稽核不過已自動退回。告警存在 D1，主機下次 `/ingest` 時交回，由主機自己決定怎麼通知（範例腳本見 `examples/audit-emit.sh`）。
+其他告警：V0 結案（notify）、V6 重複領或沒租約還想蓋章（工作可能做了兩次）、V7 blocked／failed（用改派處理，見第 6 節）、V8 輪到了 45 分鐘沒人領、V9 租約過期（有副作用的不自動重派）、V10 高優先傳票被設成待命（改派給別家 provider 的 agent；待命結束就解除）、V11 稽核不過已自動退回、V12 執行器拒絕了租約（無效、過期或不是 system 站）。告警存在 D1，主機下次 `/ingest` 時交回，由主機自己決定怎麼通知（範例腳本見 `examples/audit-emit.sh`）。
 
 自動退回：沒有副作用的傳票稽核不過滿 2 小時，而且問題全是 V4（產出不在、sha256 不符、驗收條件沒過），帳本就開一張從出問題那站接續的新傳票，body 開頭寫著這些問題，舊的作廢並記 `replaced_by`（開單者 `ledger:audit-return`，母傳票不變）。同一條鏈最多自動退回 2 次，之後停在 `audit_failed`，V4 會寫已達上限。V2、V3、V5 的問題和有副作用的傳票一律不自動退回。
 
 ## 6. 管理端（Cloudflare Access 後面）
 
 - MCP：`POST /mcp`（工具 issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents、reassign_voucher、usage_report、set_deputy、deputy_review、set_template、list_templates）。MCP 的 `tools/call` 和 REST `/v2/*` 會記下第 8 節用到的時間；`initialize`、`tools/list`、`ping` 和 `/summary` 不算
-- REST：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST /v2/vouchers/<no>/reassign` `{to, reason}`、`POST/GET /v2/agents`
+- REST：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST /v2/vouchers/<no>/reassign` `{to, reason, stop?}`、`POST/GET /v2/agents`
+- 改派是所有還沒結束的狀態的出口：open、stale、blocked、failed、audit_failed。帳本開一張從目前那站接續的新傳票（audit_failed 從 `stop` 開始；沒給就從稽核點名的第一站，再沒有就從第 1 站），舊的作廢並記 `replaced_by`。blocked、failed、audit_failed 的傳票可以交回同一位 agent。已經過期的期限會延到至少一天後，自動退回次數會帶過去，所以同一條鏈最多只會自動退回 2 次。
 
 ## 7. 測試
 
-`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，74 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理、舊資料庫升級）。
+`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，82 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理、舊資料庫升級）。
 
 ## 8. 代理（管理端沒動靜時）
 
@@ -97,7 +98,7 @@ sig = base64(Ed25519(canonical))
 | op | 輸入 | 做什麼 |
 |---|---|---|
 | `alerts` | `{}` | 開著的可處理警報、代理模式有沒有啟動、今天還能開幾張 |
-| `reassign` | `{no, to, reason}` | 只限沒有副作用、而且 V8／V9／V10 警報已開 30 分鐘以上的傳票；`to` 要是另一位已啟用、能拿那種站的 agent，不能是代理自己。route 寫在簽過的檔頭裡，所以帳本開一張從卡住那站接續的新傳票，舊的作廢並記下 `replaced_by` |
+| `reassign` | `{no, to, reason}` | 只限沒有副作用、而且 V4／V7／V8／V9／V10 警報已開 30 分鐘以上的傳票；`to` 要是已啟用、能拿那種站的 agent，不能是代理自己（audit_failed 的 `stop` 同第 6 節）。route 寫在簽過的檔頭裡，所以帳本開一張從卡住那站接續的新傳票，舊的作廢並記下 `replaced_by` |
 | `resume` | `{no, reason}` | 提早結束待命（例如額度回來了） |
 | `issue_template` | `{template, reason}` | 用管理端以 `set_template` 登記的範本開單（一律沒有副作用、沒有 system 站） |
 | `note` | `{key, reason}` | 在開著的警報上記一句；警報照原規則消失 |

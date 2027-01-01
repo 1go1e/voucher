@@ -566,6 +566,79 @@ async function reaudit2(no) { const at0 = JSON.stringify(auditOf(no));
   assert.ok(old.raw.prepare("SELECT name FROM sqlite_master WHERE name='deputy_log'").get());
   await worker.fetch(new Request(BASE + '/health'), { ...env, DB: makeD1() }); ok('old ledger gets the new columns; a fresh one is left alone'); }
 
+// second round of the outside review: every unfinished state has a way out
+{ // N1: a fenced first holder may die before pushing; the next claim of stop 1 still gets the skeleton
+  const T = await tool('issue_voucher', { subject: 'fenced first stop', body: 'x', route: [{ agent: 'writer@host1' }], side_effects: false, retry: 'safe' });
+  const [, c1] = await agent('writer@host1', 'claim', { no: T.no }); assert.ok(c1.skeleton);
+  advance(21 * 60 * 1000);
+  const [st, c2] = await agent('writer@host1', 'claim', { no: T.no }); assert.equal(st, 200); assert.equal(c2.lease, 2);
+  assert.equal(c2.skeleton, c1.skeleton); ok('a re-claim of stop 1 before any stamp gets the skeleton again'); }
+{ // N2: blocked, failed and audit_failed can be reassigned; the old voucher is voided with replaced_by
+  const B = await tool('issue_voucher', { subject: 'will block', body: 'x', route: [{ agent: 'writer@host1' }, { agent: 'reviewer@host2', kind: 'review' }], max_rejections: 1, side_effects: false, retry: 'safe',
+    deadline: new Date(clock + 3600 * 1000).toISOString() });
+  let [, c] = await agent('writer@host1', 'claim', { no: B.no }); await stamp('writer@host1', c, {});
+  for (let i = 0; i < 2; i++) { [, c] = await agent('reviewer@host2', 'claim', { no: B.no }); await stamp('reviewer@host2', c, { result: 'rejected', note: 'no' });
+    if (i === 0) { [, c] = await agent('writer@host1', 'claim', { no: B.no }); await stamp('writer@host1', c, {}); } }
+  assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(B.no).state, 'blocked');
+  advance(5 * 3600 * 1000); // the deadline is now 4 hours past
+  const r = await tool('reassign_voucher', { no: B.no, to: 'deputy@host2', reason: 'fresh reviewer' });
+  assert.equal(r.was, 'blocked'); assert.equal(r.from_stop, 2);
+  const nb = await tool('voucher_status', { no: r.new_no });
+  assert.ok(Date.parse(nb.deadline) >= clock + 23 * 3600 * 1000, 'a past deadline moves a day ahead'); assert.equal(nb.max_rejections, 1);
+  assert.equal((await tool('voucher_status', { no: B.no })).state, 'void');
+  assert.ok((await tool('reassign_voucher', { no: B.no, to: 'writer@host1', reason: 'x' })).error, 'a void voucher has no way back');
+  assert.ok((await tool('reassign_voucher', { no: r.new_no, to: 'reviewer@host2', reason: 'x', stop: 1 })).error, 'stop only for audit_failed');
+  const F = await tool('issue_voucher', { subject: 'will fail', body: 'x', route: [{ agent: 'writer@host1' }], side_effects: false, retry: 'safe' });
+  [, c] = await agent('writer@host1', 'claim', { no: F.no }); await stamp('writer@host1', c, { result: 'failed', note: 'broke' });
+  const rf = await tool('reassign_voucher', { no: F.no, to: 'writer@host1', reason: 'try again' }); assert.equal(rf.was, 'failed');
+  ok('blocked and failed vouchers can be reassigned (failed to the same agent); a past deadline moves ahead'); }
+{ // audit_failed with the voucher file missing (V5): reassign starts again at stop 1; the return count carries over
+  const A = await tool('issue_voucher', { subject: 'file never pushed', body: 'x', route: [{ agent: 'writer@host1' }], side_effects: false, retry: 'safe' });
+  const [, c] = await agent('writer@host1', 'claim', { no: A.no }); await stamp('writer@host1', c, {});
+  await cron(); assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(A.no).state, 'audit_failed');
+  env.DB.raw.prepare('UPDATE vouchers SET audit_returns=2 WHERE no=?').run(A.no);
+  const r = await tool('reassign_voucher', { no: A.no, to: 'writer@host1', reason: 'push the file this time' });
+  assert.equal(r.was, 'audit_failed'); assert.equal(r.from_stop, 1);
+  const nv = await tool('voucher_status', { no: r.new_no }); assert.equal(nv.audit_returns, 2); assert.match(env.DB.raw.prepare('SELECT body FROM vouchers WHERE no=?').get(r.new_no).body, /missing from the repo/);
+  ok('audit_failed (V5, file missing) is reassigned from stop 1 with the problem in the body; the return count carries over'); }
+{ // the deputy may reassign a V7 voucher once its alert is 30 minutes old (no side effects)
+  await tool('set_deputy', { agent: 'deputy@host2' });
+  const D = await tool('issue_voucher', { subject: 'deputy v7', body: 'x', route: [{ agent: 'writer@host1' }], side_effects: false, retry: 'safe' });
+  const [, c] = await agent('writer@host1', 'claim', { no: D.no }); await stamp('writer@host1', c, { result: 'blocked', note: 'need input' });
+  advance(24 * 3600 * 1000); await cron(); advance(31 * 60 * 1000); await cron();
+  const [st, r] = await agent('deputy@host2', 'deputy', { op: 'reassign', no: D.no, to: 'writer@host1', reason: 'writer can retry' });
+  assert.equal(st, 200); assert.equal(r.was, 'blocked');
+  await tool('set_deputy', { agent: null }); ok('the deputy can move a blocked voucher on'); }
+{ // executor refusal is its own alert (V12), not V6
+  const X = await tool('issue_voucher', { subject: 'exec', body: 'x', route: [{ agent: 'writer@host1' }] });
+  await agent('executor@host1', 'verify', { no: X.no, token: 'nope' });
+  assert.ok(openAlert('V12', X.no)); assert.ok(!openAlert('V6', X.no)); ok('executor refusal raises V12'); }
+{ // a disabled agent cannot be deputy; disabling the deputy turns deputy mode off
+  await tool('set_agent_enabled', { id: 'deputy@host2', enabled: false });
+  assert.match((await tool('set_deputy', { agent: 'deputy@host2' })).error, /enabled/);
+  await tool('set_agent_enabled', { id: 'deputy@host2', enabled: true });
+  await tool('set_deputy', { agent: 'deputy@host2' }); await tool('set_agent_enabled', { id: 'deputy@host2', enabled: false });
+  const d = await tool('set_deputy', {}); assert.equal(d.active, false); assert.equal(d.agent_enabled, false);
+  await tool('set_agent_enabled', { id: 'deputy@host2', enabled: true }); await tool('set_deputy', { agent: null });
+  ok('the deputy must be an enabled agent'); }
+{ // min_count patterns that can backtrack exponentially are refused, from the admin and from an agent child
+  assert.match((await tool('issue_voucher', { subject: 'redos', body: 'x', route: [{ agent: 'writer@host1' }], accept: { 1: [{ type: 'min_count', pattern: '(a+)+$', n: 1 }] } })).error, /repeated group/);
+  const P = await tool('issue_voucher', { subject: 'parent', body: 'x', route: [{ agent: 'writer@host1' }] });
+  const [, pc] = await agent('writer@host1', 'claim', { no: P.no });
+  const [st, r] = await agent('writer@host1', 'issue', { parent_no: P.no, token: pc.token, subject: 'kid', body: 'x', route: [{ agent: 'reviewer@host2', kind: 'review' }], accept: { 1: [{ type: 'min_count', pattern: '(\\w*)*x', n: 1 }] } });
+  assert.equal(st, 400); assert.match(r.error, /repeated group/);
+  ok('min_count refuses patterns that backtrack exponentially'); }
+{ // one part of the cron throwing does not skip the other
+  const Q = await tool('issue_voucher', { subject: 'cron isolation', body: 'x', route: [{ agent: 'writer@host1' }], accept: { 1: [{ type: 'manual', text: 'look' }] } });
+  const [, c] = await agent('writer@host1', 'claim', { no: Q.no }); const [, R] = await stamp('writer@host1', c, {});
+  repoFiles.set(`${Q.path}@HEAD`, c.skeleton + R.line_md + '\n');
+  const broken = { ...env, DB: { ...env.DB, prepare: (sql) => { if (/FROM events/.test(sql) && /tick/.test(sql)) throw new Error('boom'); return env.DB.prepare(sql); }, batch: (x) => env.DB.batch(x), raw: env.DB.raw } };
+  const p = []; const log = console.log; console.log = () => {};
+  await worker.scheduled({}, broken, { waitUntil: (x) => p.push(x) }); await Promise.all(p); console.log = log;
+  for (let i = 0; i < 12 && env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(Q.no).state === 'returned'; i++) { advance(15 * 60 * 1000); const q = []; await worker.scheduled({}, broken, { waitUntil: (x) => q.push(x) }); console.log = () => {}; await Promise.all(q); console.log = log; }
+  assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(Q.no).state, 'closed');
+  ok('the ledger audit still runs when the order-runner part of the cron throws'); }
+
 // every door the deputy key could knock on, tried in turn
 { const OPS = ['alerts', 'note', 'resume', 'reassign', 'issue_template', 'no-such-op'];
   const someNo = (await tool('list_vouchers', {})).vouchers[0].no;
@@ -641,35 +714,23 @@ async function reaudit2(no) { const at0 = JSON.stringify(auditOf(no));
   assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(t.no).state, 'closed');
   assert.ok(!alerts().some((a) => a.rule === 'V5' && /rate limit/.test(a.message) && a.resolved_ms === null));
   ok('a rate limit pauses audits until the reset, leaves the voucher as it is, then resumes'); }
-{ // with the Cloudflare cache: a file at a commit is read from GitHub once; the default-branch file is revalidated with its ETag
-  const store = new Map(); const seen = [];
-  globalThis.caches = { default: {
-    match: async (req) => { const r = store.get(req.url); return r ? r.clone() : undefined; },
-    put: async (req, res) => { store.set(req.url, res.clone()); } } };
-  const { t, c } = await oneStop('github cache', { 1: [{ type: 'contains', text: 'needle' }] });
+{ // between runs only the verdict on an output at a commit is kept (never its bytes); the voucher file is read each audit
+  const { t, c } = await oneStop('verdict cache', { 1: [{ type: 'contains', text: 'needle' }] });
   const o = { path: 'out/cache.md', commit: '9999999aaa', text: 'no match here' }; repoFiles.set(`${o.path}@${o.commit}`, o.text);
   const [, R] = await stamp('writer@host1', c, { output: o });
-  const vtext = c.skeleton + R.line_md + '\n';
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = async (url, init) => {
-    const u = String(url);
-    if (u.includes('cache.md') || u.includes(t.no)) seen.push([u.includes('ref=') ? 'commit' : 'head', init.headers['if-none-match'] || null]);
-    if (u.includes(t.no)) {
-      {
-        if (init.headers['if-none-match'] === '"v1"') return new Response(null, { status: 304, headers: { etag: '"v1"' } });
-        return new Response(vtext, { headers: { etag: '"v1"' } });
-      }
-    }
-    return realFetch(url, init);
-  };
+  repoFiles.set(`${t.path}@HEAD`, c.skeleton + R.line_md + '\n');
+  const seen = []; const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => { const u = String(url); if (u.includes('cache.md')) seen.push('output'); if (u.includes(t.no)) seen.push('file'); return realFetch(url, init); };
+  const audits = () => seen.filter((x) => x === 'file').length;
   await cron(); assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(t.no).state, 'audit_failed');
-  for (let i = 0; i < 12 && !seen.some(([k, tag]) => k === 'head' && tag); i++) { clock += 15 * 60 * 1000; await cron(); }
-  const mine = seen;
-  globalThis.fetch = realFetch; delete globalThis.caches;
-  assert.equal(JSON.parse(env.DB.raw.prepare('SELECT audit FROM vouchers WHERE no=?').get(t.no).audit).problems.length, 1);
-  assert.ok(mine.some(([k, tag]) => k === 'head' && tag === '"v1"'), 'second run revalidates the voucher file');
-  assert.equal(mine.filter(([k]) => k === 'commit').length, 1, 'the output at a commit is fetched once');
-  ok('cache: commit files kept, the voucher file revalidated with If-None-Match'); }
+  for (let i = 0; i < 12 && audits() < 2; i++) { clock += 15 * 60 * 1000; await cron(); }
+  globalThis.fetch = realFetch;
+  assert.ok(audits() >= 2, 'audited twice');
+  assert.equal(seen.filter((x) => x === 'output').length, 1, 'the output at a commit is read once');
+  const row = env.DB.raw.prepare("SELECT * FROM audit_cache WHERE key LIKE '%9999999aaa%'").get();
+  assert.deepEqual(Object.keys(row).sort(), ['at_ms', 'fails', 'key', 'manual', 'sha256', 'size']); assert.ok(!JSON.stringify(row).includes('no match here'));
+  assert.match(JSON.parse(env.DB.raw.prepare('SELECT audit FROM vouchers WHERE no=?').get(t.no).audit).problems[0], /does not contain "needle"/);
+  ok('verdict cache: an output at a commit is read once, no file content is kept, the voucher file is read every audit'); }
 
 // disabled agent, old endpoints untouched
 { await tool('set_agent_enabled', { id: 'reviewer@host2', enabled: false }); const [st] = await agent('reviewer@host2', 'inbox'); assert.equal(st, 403); ok('disabled agent refused'); }

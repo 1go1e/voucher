@@ -3,7 +3,7 @@ import { currentStop } from './agent.js';
 import { DAY, MIN, sha256hex } from './core.js';
 import { GH_PAUSE_KEY, checkRules, ghFile, newGhRun, sha256bytes } from './github.js';
 import { issueVoucher, logEvent } from './issue.js';
-import { AUDIT_RETURN_AFTER_MS, MAX_AUDIT_RETURNS, MAX_LEASE_MS, UNCLAIMED_ALERT_MS, beforeStamps, localIso, nowIso, stampCanonical, verifyEd25519 } from './ledger-base.js';
+import { AUDIT_CACHE_DAYS, AUDIT_RETURN_AFTER_MS, MAX_AUDIT_RETURNS, MAX_LEASE_MS, UNCLAIMED_ALERT_MS, beforeStamps, localIso, nowIso, stampCanonical, verifyEd25519 } from './ledger-base.js';
 import { raise } from './orders.js';
 
 // ---------------------------------------------------------------- audit V1–V5
@@ -62,11 +62,19 @@ export async function auditVoucher(env, v, now, gh = newGhRun()) {
       if (rules.some((r) => r.type !== 'manual')) problems.push(`V4 stop ${stop} needs an output file, but the stamp says "-"`);
       continue;
     }
-    const f = await ghFile(env, v.repo, s.output_path, s.output_commit, gh);
-    if (f.error) return { ok: false, pending: f.error, rateLimited: f.rateLimited, problems, notes };
-    if (f.missing) { problems.push(`V4 stop ${stop} output ${s.output_path}@${s.output_commit.slice(0, 7)} does not exist`); continue; }
-    if ((await sha256bytes(f.bytes)) !== s.output_sha256) { problems.push(`V4 stop ${stop} output sha256 mismatch`); continue; }
-    const c = checkRules(rules, new TextDecoder().decode(f.bytes), f.bytes.length);
+    // a file at a commit never changes, so its verdict (sha256, size, rule results) is kept; the file is not
+    const ckey = `${v.repo}|${s.output_path}|${s.output_commit}|${await sha256hex(JSON.stringify(rules))}`;
+    let c = await env.DB.prepare('SELECT sha256, fails, manual FROM audit_cache WHERE key=?').bind(ckey).first();
+    if (c) c = { sha256: c.sha256, fails: JSON.parse(c.fails), manual: JSON.parse(c.manual) };
+    else {
+      const f = await ghFile(env, v.repo, s.output_path, s.output_commit, gh);
+      if (f.error) return { ok: false, pending: f.error, rateLimited: f.rateLimited, problems, notes };
+      if (f.missing) { problems.push(`V4 stop ${stop} output ${s.output_path}@${s.output_commit.slice(0, 7)} does not exist`); continue; }
+      c = { sha256: await sha256bytes(f.bytes), ...checkRules(rules, new TextDecoder().decode(f.bytes), f.bytes.length) };
+      await env.DB.prepare('INSERT OR REPLACE INTO audit_cache (key, sha256, size, fails, manual, at_ms) VALUES (?,?,?,?,?,?)')
+        .bind(ckey, c.sha256, f.bytes.length, JSON.stringify(c.fails), JSON.stringify(c.manual), now).run();
+    }
+    if (c.sha256 !== s.output_sha256) { problems.push(`V4 stop ${stop} output sha256 mismatch`); continue; }
     c.fails.forEach((x) => problems.push(`V4 stop ${stop} acceptance: ${x}`));
     c.manual.forEach((x) => notes.push(`stop ${stop} needs a person to check: ${x}`));
   }
@@ -149,12 +157,13 @@ export async function ledgerCron(env, now = Date.now()) {
       active.add(`V5:${vm || '-'}:${v.no}`); // waiting for its turn to be audited
     }
   }
+  await env.DB.prepare('DELETE FROM audit_cache WHERE at_ms < ?').bind(now - AUDIT_CACHE_DAYS * DAY).run();
   // resolve ledger alerts whose condition is gone. V0 (closed, notify) clears once handed out;
-  // V6 (duplicate claim/stamp) is an event, kept 24h after the last sighting.
+  // V6 (duplicate claim/stamp) and V12 (executor refused) are events, kept 24h after the last sighting.
   const { results: openAl } = await env.DB.prepare("SELECT key, rule, last_ms, delivered_ms FROM alerts WHERE resolved_ms IS NULL AND rule LIKE 'V%'").all();
   const res = openAl.filter((a) => {
     if (a.rule === 'V0' || a.rule === 'V11') return !!a.delivered_ms;
-    if (a.rule === 'V6') return now - a.last_ms > DAY;
+    if (a.rule === 'V6' || a.rule === 'V12') return now - a.last_ms > DAY;
     return !active.has(a.key);
   });
   if (res.length) await env.DB.batch(res.map((a) => env.DB.prepare('UPDATE alerts SET resolved_ms=? WHERE key=?').bind(now, a.key)));

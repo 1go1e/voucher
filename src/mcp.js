@@ -36,8 +36,8 @@ export const MCP_TOOLS = [
       priority: { type: 'string', enum: ['high', 'normal', 'low'] }, repo: { type: 'string' }, remove: { type: 'boolean' } } } },
   { name: 'usage_report', description: 'Model, tokens and time the agents reported on their stamps, summed by agent or by model since an ISO time (default 7 days).',
     inputSchema: { type: 'object', properties: { since: { type: 'string' }, by: { type: 'string', enum: ['agent', 'model'] } } } },
-  { name: 'reassign_voucher', description: 'Give the current stop of an open voucher to another agent (for example after V8 or V10). The route is signed, so the ledger issues a voucher that continues from that stop and voids the old one with replaced_by. reason is required.',
-    inputSchema: { type: 'object', required: ['no', 'to', 'reason'], properties: { no: { type: 'string' }, to: { type: 'string' }, reason: { type: 'string' } } } },
+  { name: 'reassign_voucher', description: 'Continue a voucher as a new one with another agent (or, when it is blocked, failed or audit_failed, the same agent) and void the old one with replaced_by. Works from open, stale, blocked, failed and audit_failed: the way out of every unfinished state. It starts at the current stop; for audit_failed it starts at stop (optional), else the first stop the audit named, else stop 1. A past deadline is moved to at least a day ahead; the automatic-return count carries over. reason is required.',
+    inputSchema: { type: 'object', required: ['no', 'to', 'reason'], properties: { no: { type: 'string' }, to: { type: 'string' }, reason: { type: 'string' }, stop: { type: 'integer', minimum: 1, description: 'audit_failed only: the stop to continue from' } } } },
   { name: 'list_templates', description: 'List the voucher templates the deputy may issue.', inputSchema: { type: 'object', properties: {} } },
 ];
 
@@ -74,7 +74,7 @@ export async function mcpHandle(req, env, email, now) {
     const fail = (code, message) => ({ jsonrpc: '2.0', id: m.id, error: { code, message } });
     if (m.method === 'initialize') {
       return reply({ protocolVersion: m.params?.protocolVersion || '2025-06-18', capabilities: { tools: {} },
-        serverInfo: { name: LEDGER_NAME, version: '2.5.0' },
+        serverInfo: { name: LEDGER_NAME, version: '2.6.0' },
         instructions: 'Voucher ledger: issue, inspect and void vouchers, register agent public keys. It only keeps records and never runs any work.' });
     }
     if (m.method === 'ping') return reply({});

@@ -94,13 +94,14 @@ export async function agentClaim(env, agent, input, now) {
     return [409, { error: 'already claimed', stop: v.cur_stop }];
   }
   await logEvent(env, agent.vm, takeover ? 'claim-fenced' : 'claim', no, now, { agent: agent.id, stop: v.cur_stop, lease: v.claims + 1 });
-  const firstClaim = v.last_line === 0 && v.cur_stop === 1 && v.claims === 0;
+  // every claim of stop 1 before its first stamp gets the skeleton: a fenced first holder may have died before pushing
+  const firstClaim = v.last_line === 0 && v.cur_stop === 1;
   return [200, {
     no, stop: v.cur_stop, kind: s.kind, token, lease: v.claims + 1, lease_expires: nowIso(expires),
     subject: v.subject, body: v.body, accept: JSON.parse(v.accept)[v.cur_stop] || [],
     side_effects: !!v.side_effects, retry: v.retry,
     repo: v.repo, path: v.path, prev_hash: v.last_hash, next_line: v.last_line + 1,
-    // the first stop writes the file; later stops append to it
+    // stop 1 writes the file (or leaves an identical one in place); later stops append to it
     skeleton: firstClaim ? v.skeleton : null,
   }];
 }
@@ -254,7 +255,7 @@ export async function executorVerify(env, executor, input, now) {
   const ok = !!v && v.lease_token === token && v.state === 'open' && v.lease_expires_ms > now &&
     s && s.kind === 'system' && v.lease_agent.split('@')[1] === executor.vm;
   await logEvent(env, executor.vm, ok ? 'exec-ok' : 'exec-refused', VOUCHER_RE.test(no) ? no : null, now, { executor: executor.id });
-  if (!ok && v) await raise(env, 'V6', executor.vm, no, `executor refused ${no}: lease invalid or not a system stop`, now);
+  if (!ok && v) await raise(env, 'V12', executor.vm, no, `executor refused ${no}: lease invalid or not a system stop`, now);
   return [200, { valid: ok }];
 }
 

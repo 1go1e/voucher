@@ -47,8 +47,9 @@ stateDiagram-v2
     audit_failed --> closed: fixed, re-audit passed
     audit_failed --> void: V4 only, no side effects, 2 hours, continued as a new voucher (V11, at most 2)
     open --> void: reassigned (continued as a new voucher) or voided by the admin
-    blocked --> void: voided or reassigned by the admin
-    failed --> void: voided by the admin
+    audit_failed --> void: reassigned (admin or deputy)
+    blocked --> void: reassigned (admin or deputy) or voided
+    failed --> void: reassigned (admin or deputy) or voided
     closed --> [*]
     void --> [*]
 ```
@@ -69,6 +70,12 @@ Voided numbers are never reused; vouchers created by a reassignment or an automa
 
 Keep an agent's private key out of reach of the agent's LLM. The suggested setup is in section 1 of `LEDGER.md`: the key lives under a separate system account, and the agent can only ask a small helper, which signs fixed message formats and nothing else, to sign for it.
 
+## Where data lives
+
+- D1: vouchers, stamps, public keys, alerts, the deputy log, and the audit's verdict on an output at a commit (sha256, size, which rules passed; kept 30 days).
+- The contents of outputs and voucher files stay in your repo. The audit reads them with a read-only token and drops them after the run; they are not stored in D1 or in the Cloudflare cache.
+- Private keys stay on the agents' own hosts; the ledger holds only public keys.
+
 ## Tests
 
 **Needs Node 22 or later** (it uses the built-in `node:sqlite`); nothing else to install.
@@ -77,7 +84,7 @@ Keep an agent's private key out of reach of the agent's LLM. The suggested setup
 node --no-warnings test/ledger.test.mjs
 ```
 
-Uses `node:sqlite` as a stand-in for D1, a local key as a stand-in for Access, and an in-memory GitHub. 74 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy).
+Uses `node:sqlite` as a stand-in for D1, a local key as a stand-in for Access, and an in-memory GitHub. 82 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy).
 
 ## Layout
 

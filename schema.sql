@@ -126,3 +126,14 @@ CREATE TABLE IF NOT EXISTS deputy_log (
   detail TEXT,                    -- small JSON
   seen_ms INTEGER                 -- set when the admin side reviewed it
 );
+
+-- Audit verdict cache (v2.6): for an output at a commit, the sha256, size and rule results; never the file itself.
+-- Rows older than 30 days are deleted by the cron.
+CREATE TABLE IF NOT EXISTS audit_cache (
+  key TEXT PRIMARY KEY,           -- repo|path|commit|sha256(rules)
+  sha256 TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  fails TEXT NOT NULL,            -- JSON list of failed rules
+  manual TEXT NOT NULL,           -- JSON list of rules a person checks
+  at_ms INTEGER NOT NULL
+);

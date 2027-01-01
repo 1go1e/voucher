@@ -20,11 +20,17 @@ export const DEPUTY_TABLES = [
   'CREATE TABLE IF NOT EXISTS deputy_templates (id TEXT PRIMARY KEY, spec TEXT NOT NULL, created_ms INTEGER NOT NULL)',
   `CREATE TABLE IF NOT EXISTS deputy_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL, agent TEXT NOT NULL,
      op TEXT NOT NULL, no TEXT, detail TEXT, seen_ms INTEGER)`,
+  // the audit's verdict on an output at a commit (never the file itself), so re-audits need not re-read it
+  `CREATE TABLE IF NOT EXISTS audit_cache (key TEXT PRIMARY KEY, sha256 TEXT NOT NULL, size INTEGER NOT NULL,
+     fails TEXT NOT NULL, manual TEXT NOT NULL, at_ms INTEGER NOT NULL)`,
 ];
+export const AUDIT_CACHE_DAYS = 30;
 export const DEPUTY_AFTER_MS = 30 * MIN;         // an actionable alert open this long with no admin call -> deputy mode
 export const DEPUTY_DAILY = 5;                   // vouchers a deputy may create per 24 hours (reissues + templates)
 export const DEPUTY_RULES = ['V4', 'V7', 'V8', 'V9', 'V10'];
-export const REASSIGN_RULES = ['V8', 'V9', 'V10'];
+export const REASSIGN_RULES = ['V4', 'V7', 'V8', 'V9', 'V10'];
+// states a voucher can be reassigned from: every state that is not finished has a way out
+export const REASSIGNABLE = ['open', 'stale', 'blocked', 'failed', 'audit_failed'];
 export const TEMPLATE_RE = /^[a-z][a-z0-9-]{1,40}$/;
 
 // Columns added after the first release. D1 has no "ADD COLUMN IF NOT EXISTS", so try once per isolate
@@ -43,6 +49,31 @@ export async function upgradeSchema(env) {
   schemaChecked.add(env.DB);
 }
 export const RULE_TYPES = new Set(['exists', 'min_bytes', 'contains', 'min_count', 'manual']);
+
+// min_count patterns run in cron over agent output, and agents may write accept rules on child vouchers, so a
+// pattern that can backtrack exponentially is refused: no backreferences, and no quantified group that holds
+// a quantifier or an alternation, e.g. (a+)+, (\w*)*, (a|ab)*. Returns the reason, or '' when it is safe.
+export function unsafePattern(p) {
+  p = String(p);
+  if (/\\[1-9]|\\k</.test(p)) return 'backreferences are not allowed';
+  const stack = [];
+  const isQuant = (i) => p[i] === '*' || p[i] === '+' || p[i] === '?' || (p[i] === '{' && /^\{[0-9]+(,[0-9]*)?\}/.test(p.slice(i)));
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === '\\') { i++; continue; }
+    if (c === '[') { i++; if (p[i] === '^') i++; if (p[i] === ']') i++; while (i < p.length && p[i] !== ']') { if (p[i] === '\\') i++; i++; } continue; }
+    if (c === '(') { stack.push({ quant: false, alt: false }); if (p[i + 1] === '?') i++; continue; }
+    if (c === '|') { if (stack.length) stack[stack.length - 1].alt = true; continue; }
+    if (c === ')') {
+      const g = stack.pop() || { quant: false, alt: false };
+      if (isQuant(i + 1) && (g.quant || g.alt)) return 'a repeated group holds a repeat or an alternation (catastrophic backtracking)';
+      if (stack.length && (g.quant || isQuant(i + 1))) stack[stack.length - 1].quant = true;
+      continue;
+    }
+    if (isQuant(i) && stack.length) stack[stack.length - 1].quant = true;
+  }
+  return '';
+}
 export const LEASE_MS = 20 * MIN;
 export const MAX_LEASE_MS = 3 * HOUR;
 export const UNCLAIMED_ALERT_MS = 45 * MIN;

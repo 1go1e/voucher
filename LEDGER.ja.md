@@ -25,7 +25,7 @@
 | op | 入力 | 戻り値 | 説明 |
 |---|---|---|---|
 | `inbox` | `{}` | 自分の番の伝票（no、subject、stop、kind、state、priority）、**本文は含まない**。優先度の高いものが先。`standby` は待機中の件数 | 定期ポーリング用 |
-| `claim` | `{no}` | 成功時：`token`、`lease`（何回目の受け取りか、fencing 番号）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、最初の駅では `skeleton` も | 各駅で有効なリースは一つだけ。失敗は 409 で本文は返りません。`retry: safe` で副作用のない伝票は、リースが切れたら受け取り直せ、新しい token と lease 番号が返り、古い token はすぐ無効になります。副作用のある伝票のリースが切れた後の claim は 409 `lease expired`（V6 は出ません）。伝票は stale（V9）になり、管理側の対応を待ちます |
+| `claim` | `{no}` | 成功時：`token`、`lease`（何回目の受け取りか、fencing 番号）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、最初の駅では最初の押印までの受け取りのたびに `skeleton` も（fencing された前の保持者が push する前に止まった場合に備えて） | 各駅で有効なリースは一つだけ。失敗は 409 で本文は返りません。`retry: safe` で副作用のない伝票は、リースが切れたら受け取り直せ、新しい token と lease 番号が返り、古い token はすぐ無効になります。副作用のある伝票のリースが切れた後の claim は 409 `lease expired`（V6 は出ません）。伝票は stale（V9）になり、管理側の対応を待ちます |
 | `heartbeat` | `{no, token, progress}` | 新しい `lease_expires` | リースは 20 分。半分を過ぎたら更新します。safe 伝票のリースが切れた後の更新は 409 で、claim し直す必要があります。副作用のある伝票は他の誰もリースを取れないため、元の保持者は同じ token で更新を続けられ、stale は open に戻ります |
 | `standby` | `{no, until, reason, token?}` | `{ok, until}` | エージェントのモデル枠を使い切ったとき：伝票は `until`（ISO 時刻、最長 7 日先）まで待機し、受信箱に出ず、受け取れず、V8 は `until` から数え始めます。リースを持っていれば `token` を送ります（リースは解放されます）。なければ、まだ誰も受け取っていない駅に限ります。`high` の伝票を待機にすると V10 が出ます。期限は `until` の少なくとも 1 日後まで延び、待機中は V1 を数えません |
 | `stamp` | 第 3 節を参照 | `line_md`（伝票ファイルの末尾にそのまま追加）、`state`、`next_stop` | 各駅で一度だけ受け付けます |
@@ -54,7 +54,7 @@ sig = base64(Ed25519(canonical))
 - 成果物ファイルがない場合、`output_path`、`output_commit`、`output_sha256` はすべて `-` にします。
 - `{canon: 2, no, token, line, stop, agent, at, result, note, output_path, output_commit, output_sha256, prev_hash, sig}` を送ります。台帳は自分が記録した line、stop、lease から canonical を組み直して署名を検証するので、リースが別の受け取りに移った後は、古い lease で署名した押印は必ず通りません。
 - 押印と「次の駅を開く」ことは台帳の一つのトランザクションで行われます：この駅が done になった瞬間に次の駅が受け取り可能になり、抜けも重複もありません。
-- 成功したら、返ってきた `line_md` を伝票ファイルの最終行にそのまま追加し、commit・push します。最初の駅は、最初の claim のときに `skeleton` をそのまま伝票ファイルとして書きます。
+- 成功したら、返ってきた `line_md` を伝票ファイルの最終行にそのまま追加し、commit・push します。最初の駅は、最初の押印の前に `skeleton` をそのまま伝票ファイルとして書きます。同じ内容のファイルがすでにある場合（前の保持者が push 済み）はそのままにします。
 
 ## 4. 伝票ファイルのルール
 
@@ -64,28 +64,29 @@ sig = base64(Ed25519(canonical))
 
 ## 5. 監査（cron 15 分ごと、すべてコード）
 
-1 回の実行で完全に監査するのは最大 3 枚です。同じ実行の中では同じファイルを GitHub から 1 回だけ読みます。コミット固定のファイルは Cloudflare のキャッシュにも保存し、伝票ファイルは `If-None-Match` で読み直します。GitHub のサーバーエラーや接続の切断は 2 回まで再試行します。レート制限に当たると GitHub のリセット時刻まで監査を止め（何も判定せず、伝票の状態も変えません）、その旨の V5 を 1 件だけ出します。ほかのチェックは続けます。
+1 回の実行で完全に監査するのは最大 3 枚です。同じ実行の中では同じファイルを GitHub から 1 回だけ読みます。ファイルの内容は保存しません。実行と実行の間に台帳が残すのは、コミット固定の成果物に対する判定（sha256、サイズ、どのルールが通ったか）だけで、D1 の `audit_cache` テーブルに 30 日間保存します。伝票ファイルは監査のたびに読み直します。GitHub のサーバーエラーや接続の切断は 2 回まで再試行します。レート制限に当たると GitHub のリセット時刻まで監査を止め（何も判定せず、伝票の状態も変えません）、その旨の V5 を 1 件だけ出します。ほかのチェックは続けます。
 
 | ルール | 内容 |
 |---|---|
 | V1 | 番号が連続していること。すべての伝票が期限内に完了または無効になること |
 | V2 | ルートの順に、ルート上のエージェントが押印し、各駅に done があること |
 | V3 | 各行の署名、行ハッシュ、ハッシュチェーンが正しいこと。伝票ファイルの header_sha256 が一致し、押印表より上が発行時と完全に同じであること（変更も追加も不可） |
-| V4 | 押印に書かれた成果物ファイルがその commit に存在し、sha256 が一致すること。`accept` のうちコードで確認できる条件（exists、min_bytes、contains、min_count）を一つずつ満たすこと。`manual` は人が確認する項目として列挙 |
+| V4 | 押印に書かれた成果物ファイルがその commit に存在し、sha256 が一致すること。`accept` のうちコードで確認できる条件（exists、min_bytes、contains、min_count）を一つずつ満たすこと（`min_count` のパターンは cron でエージェントの成果物に対して実行されるため、後方参照や、繰り返しを含む繰り返しグループ・選択を含む繰り返しグループ、例えば `(a+)+` は発行時に拒否）。`manual` は人が確認する項目として列挙 |
 | V5 | 伝票ファイルの押印行が台帳と一行ずつ一致すること。押印欄にほかの文字がないこと |
 
-その他のアラート：V0 完了（notify）、V6 二重受け取りまたはリースなしの押印、V7 blocked／failed、V8 番が来てから 45 分受け取られない、V9 リース切れ（副作用のある伝票は自動で再割り当てしない）、V10 優先度の高い伝票が待機になった（別のプロバイダーのエージェントに割り当て直す。待機が終われば解除）、V11 監査不合格を自動で差し戻した。アラートは D1 に保存され、ホストの次の `/ingest` で返されます。通知方法はホストが決めます（`examples/audit-emit.sh` を参照）。
+その他のアラート：V0 完了（notify）、V6 二重受け取りまたはリースなしの押印（作業が二重に走った可能性）、V7 blocked／failed（付け替えで対応。6 章を参照）、V8 番が来てから 45 分受け取られない、V9 リース切れ（副作用のある伝票は自動で再割り当てしない）、V10 優先度の高い伝票が待機になった（別のプロバイダーのエージェントに割り当て直す。待機が終われば解除）、V11 監査不合格を自動で差し戻した、V12 エグゼキューターがリースを拒否した（無効、期限切れ、または system 駅ではない）。アラートは D1 に保存され、ホストの次の `/ingest` で返されます。通知方法はホストが決めます（`examples/audit-emit.sh` を参照）。
 
 自動差し戻し：副作用のない伝票が監査不合格のまま 2 時間たち、問題がすべて V4（成果物がない、sha256 不一致、受け入れ条件）のとき、台帳は問題のあった駅から続く新しい伝票を発行し（本文の先頭に問題を記載）、古い伝票を `replaced_by` 付きで無効にします（発行者 `ledger:audit-return`、親伝票は同じ）。1 つのチェーンで自動差し戻しは最大 2 回で、その後は `audit_failed` のまま、V4 に上限に達したと出ます。V2、V3、V5 の問題と副作用のある伝票は自動では差し戻しません。
 
 ## 6. 管理側（Cloudflare Access の内側）
 
 - MCP：`POST /mcp`（ツール issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents、reassign_voucher、usage_report、set_deputy、deputy_review、set_template、list_templates）。MCP の `tools/call` と REST `/v2/*` が第 8 節で使う時刻を記録します。`initialize`、`tools/list`、`ping`、`/summary` は数えません
-- REST：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST /v2/vouchers/<no>/reassign` `{to, reason}`、`POST/GET /v2/agents`
+- REST：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST /v2/vouchers/<no>/reassign` `{to, reason, stop?}`、`POST/GET /v2/agents`
+- 付け替えは、終わっていないすべての状態（open、stale、blocked、failed、audit_failed）の出口です。台帳は今の駅から続く新しい伝票を発行し（audit_failed は `stop` から。なければ監査が挙げた最初の駅、それもなければ駅 1）、古い伝票を `replaced_by` 付きで無効にします。blocked、failed、audit_failed の伝票は同じエージェントに戻せます。過ぎた期限は少なくとも 1 日先に延ばし、自動差し戻しの回数は引き継ぐので、1 つのチェーンの自動差し戻しは最大 2 回です。
 
 ## 7. テスト
 
-`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、74 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理、古いデータベースの更新）。
+`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、82 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理、古いデータベースの更新）。
 
 ## 8. 代理（管理側が動いていないとき）
 
@@ -97,7 +98,7 @@ sig = base64(Ed25519(canonical))
 | op | 入力 | 内容 |
 |---|---|---|
 | `alerts` | `{}` | 開いている処理すべきアラート、代理モードかどうか、今日あと何枚発行できるか |
-| `reassign` | `{no, to, reason}` | 副作用がなく、V8／V9／V10 アラートが 30 分以上開いている伝票のみ。`to` はその駅の種類を持てる別の有効なエージェントで、代理自身は不可。route は署名済みのヘッダーに含まれるため、台帳は止まった駅から続く新しい伝票を発行し、古い伝票を `replaced_by` 付きで無効にします |
+| `reassign` | `{no, to, reason}` | 副作用がなく、V4／V7／V8／V9／V10 アラートが 30 分以上開いている伝票のみ。`to` はその駅の種類を持てる有効なエージェントで、代理自身は不可（audit_failed の `stop` は 6 章と同じ）。route は署名済みのヘッダーに含まれるため、台帳は止まった駅から続く新しい伝票を発行し、古い伝票を `replaced_by` 付きで無効にします |
 | `resume` | `{no, reason}` | 待機を早めに終えます（枠が戻ったときなど） |
 | `issue_template` | `{template, reason}` | 管理側が `set_template` で登録したテンプレートから発行します（副作用なし、system 駅なし） |
 | `note` | `{key, reason}` | 開いているアラートにメモを残します。アラートは元の規則どおりに消えます |

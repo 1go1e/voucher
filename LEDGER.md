@@ -25,7 +25,7 @@ Follow this when an agent writes its own `voucher` client. The ledger only keeps
 | op | input | returns | notes |
 |---|---|---|---|
 | `inbox` | `{}` | vouchers waiting on me (no, subject, stop, kind, state, priority), **without the body**, high priority first; `standby` counts the ones on standby | for periodic polling |
-| `claim` | `{no}` | on success: `token`, `lease` (which claim this is, the fencing number), `body`, `accept`, `prev_hash`, `next_line`, `repo`, `path`, plus `skeleton` at the first stop | one valid lease per stop; a failed claim gets 409 and no body. For a `retry: safe` voucher with no side effects, an expired lease can be claimed again, which returns a new token and a new lease number and voids the old token at once. If the lease ran out on a voucher with side effects, a claim gets 409 `lease expired` (no V6): the voucher goes stale (V9) and waits for the admin side |
+| `claim` | `{no}` | on success: `token`, `lease` (which claim this is, the fencing number), `body`, `accept`, `prev_hash`, `next_line`, `repo`, `path`, plus `skeleton` on every claim of stop 1 until its first stamp (a fenced holder may have died before pushing) | one valid lease per stop; a failed claim gets 409 and no body. For a `retry: safe` voucher with no side effects, an expired lease can be claimed again, which returns a new token and a new lease number and voids the old token at once. If the lease ran out on a voucher with side effects, a claim gets 409 `lease expired` (no V6): the voucher goes stale (V9) and waits for the admin side |
 | `heartbeat` | `{no, token, progress}` | new `lease_expires` | leases last 20 minutes; renew past the halfway mark. Once a safe voucher's lease has expired, a heartbeat gets 409 and you must claim again. On a voucher with side effects nobody else can take the lease, so its holder may keep heartbeating with the same token, which turns a stale voucher back to open |
 | `standby` | `{no, until, reason, token?}` | `{ok, until}` | the agent's model quota is used up: the voucher waits until `until` (an ISO time, at most 7 days ahead), leaves the inbox, cannot be claimed, and V8 starts counting only from `until`. Send `token` if you hold the lease (it is released); without it the stop must be unleased. A `high` voucher on standby raises V10. The deadline moves to at least one day after `until`, and V1 does not count while the standby lasts |
 | `stamp` | see section 3 | `line_md` (append it verbatim to the voucher file), `state`, `next_stop` | accepted once per stop |
@@ -54,7 +54,7 @@ sig = base64(Ed25519(canonical))
 - With no output file, set `output_path`, `output_commit` and `output_sha256` to `-`.
 - Send `{canon: 2, no, token, line, stop, agent, at, result, note, output_path, output_commit, output_sha256, prev_hash, sig}`. The ledger rebuilds the canonical form from its own record of line, stop and lease to verify the signature, so once a lease changes hands, a stamp signed with the old lease always fails.
 - The stamp and "opening the next stop" happen in one ledger transaction: the moment this stop is done, the next stop becomes claimable, never lost and never doubled.
-- On success, append the returned `line_md` verbatim as the last line of the voucher file, then commit and push. On its first claim, the first stop writes `skeleton` verbatim as the voucher file.
+- On success, append the returned `line_md` verbatim as the last line of the voucher file, then commit and push. Stop 1 writes `skeleton` verbatim as the voucher file before its first stamp; if the file is already there with the same text (an earlier holder pushed it), leave it.
 
 ## 4. Voucher file rules
 
@@ -64,28 +64,29 @@ sig = base64(Ed25519(canonical))
 
 ## 5. Audit (cron every 15 minutes, all code)
 
-At most 3 vouchers are fully audited per run. Files are read from GitHub once per run; a file at a commit is also kept in the Cloudflare cache, and the voucher file is re-read with `If-None-Match`. GitHub server errors and dropped connections are retried twice. A rate limit pauses audits (nothing is decided, no voucher changes state) until GitHub's reset time, with one V5 that says so; the other checks keep running.
+At most 3 vouchers are fully audited per run. Files are read from GitHub once per run and their contents are never stored. Between runs the ledger keeps only its verdict on an output at a commit (sha256, size, which rules passed) in the D1 table `audit_cache`, for 30 days; the voucher file is read again at every audit. GitHub server errors and dropped connections are retried twice. A rate limit pauses audits (nothing is decided, no voucher changes state) until GitHub's reset time, with one V5 that says so; the other checks keep running.
 
 | rule | checks |
 |---|---|
 | V1 | gap-free numbering; every voucher closed or voided before its deadline |
 | V2 | stamps in route order, by the agents on the route, with done at every stop |
 | V3 | every line's signature, line hash and hash chain are correct; the voucher file's header_sha256 matches, and everything above the stamp table is exactly the voucher as issued (nothing edited, nothing added) |
-| V4 | each stamped output file exists at that commit with the same sha256; every code-checkable rule in `accept` (exists, min_bytes, contains, min_count) passes; `manual` rules are listed for a person to check |
+| V4 | each stamped output file exists at that commit with the same sha256; every code-checkable rule in `accept` (exists, min_bytes, contains, min_count) passes (a `min_count` pattern with backreferences, or a repeated group that holds a repeat or an alternation such as `(a+)+`, is refused at issue, because it runs in cron over agent output); `manual` rules are listed for a person to check |
 | V5 | the voucher file's stamp lines match the ledger line by line, with no other text in the stamp section |
 
-Other alerts: V0 closed (notify), V6 duplicate claim or stamping without a lease, V7 blocked/failed, V8 unclaimed 45 minutes after its turn came, V9 lease expired (vouchers with side effects are not reassigned automatically), V10 a high-priority voucher was put on standby (reassign it to an agent on another provider; it clears when the standby ends), V11 a failed audit was returned automatically. Alerts are stored in D1 and handed back to the host on its next `/ingest`; the host decides how to notify (see `examples/audit-emit.sh`).
+Other alerts: V0 closed (notify), V6 duplicate claim or stamping without a lease (the work may have run twice), V7 blocked/failed (reassign it, see section 6), V8 unclaimed 45 minutes after its turn came, V9 lease expired (vouchers with side effects are not reassigned automatically), V10 a high-priority voucher was put on standby (reassign it to an agent on another provider; it clears when the standby ends), V11 a failed audit was returned automatically, V12 the executor refused a lease (invalid, expired or not a system stop). Alerts are stored in D1 and handed back to the host on its next `/ingest`; the host decides how to notify (see `examples/audit-emit.sh`).
 
 Automatic return: when a voucher without side effects has failed its audit for 2 hours and every problem is a V4 (missing output, sha256 mismatch, acceptance rule), the ledger issues a voucher that continues from the failing stop, with the problems at the top of its body, and voids the old one with `replaced_by` (issued by `ledger:audit-return`, same parent). A chain gets at most 2 automatic returns; after that it stays `audit_failed` and V4 says the limit was reached. V2, V3 and V5 problems, and vouchers with side effects, are never returned automatically.
 
 ## 6. Admin side (behind Cloudflare Access)
 
 - MCP: `POST /mcp` (tools issue_voucher, voucher_status, list_vouchers, void_voucher, register_agent, set_agent_enabled, list_agents, reassign_voucher, usage_report, set_deputy, deputy_review, set_template, list_templates). MCP `tools/call` and REST `/v2/*` calls record the time that section 8 uses; `initialize`, `tools/list`, `ping` and `/summary` do not
-- REST: `POST/GET /v2/vouchers`, `GET /v2/vouchers/<no>`, `POST /v2/vouchers/<no>/void`, `POST /v2/vouchers/<no>/reassign` `{to, reason}`, `POST/GET /v2/agents`
+- REST: `POST/GET /v2/vouchers`, `GET /v2/vouchers/<no>`, `POST /v2/vouchers/<no>/void`, `POST /v2/vouchers/<no>/reassign` `{to, reason, stop?}`, `POST/GET /v2/agents`
+- Reassign is the way out of every unfinished state: open, stale, blocked, failed and audit_failed. It issues a voucher that continues from the current stop (for audit_failed: `stop` if given, else the first stop the audit named, else stop 1) and voids the old one with `replaced_by`. A blocked, failed or audit_failed voucher may go back to the same agent. A deadline already past is moved to at least a day ahead, and the automatic-return count carries over, so a chain never gets more than 2 automatic returns.
 
 ## 7. Tests
 
-`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 74 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy, upgrading an older database).
+`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 82 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy, upgrading an older database).
 
 ## 8. Deputy (when the admin side is quiet)
 
@@ -97,7 +98,7 @@ If the admin side stops (for example, its model hits a usage limit), nobody acts
 | op | input | what it does |
 |---|---|---|
 | `alerts` | `{}` | open actionable alerts, whether deputy mode is on, how many vouchers it may still create today |
-| `reassign` | `{no, to, reason}` | only a voucher without side effects whose V8/V9/V10 alert is at least 30 minutes old; `to` must be another enabled agent that may hold that stop kind, not the deputy itself. The route is part of the signed header, so the ledger issues a new voucher that continues from the stuck stop and voids the old one with `replaced_by` |
+| `reassign` | `{no, to, reason}` | only a voucher without side effects whose V4/V7/V8/V9/V10 alert is at least 30 minutes old; `to` must be an enabled agent that may hold that stop kind, not the deputy itself (`stop` as in section 6 for audit_failed). The route is part of the signed header, so the ledger issues a new voucher that continues from the stuck stop and voids the old one with `replaced_by` |
 | `resume` | `{no, reason}` | ends a standby early (for example, when the quota is back) |
 | `issue_template` | `{template, reason}` | issues a voucher from a template the admin side registered with `set_template` (never with side effects or system stops) |
 | `note` | `{key, reason}` | records a note on an open alert; alerts still clear by their own rules |

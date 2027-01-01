@@ -47,8 +47,9 @@ stateDiagram-v2
     audit_failed --> closed: 補好後重查通過
     audit_failed --> void: 只剩 V4、沒有副作用、滿 2 小時，接續開新單（V11，最多 2 次）
     open --> void: 改派（接續開新單）或管理端作廢
-    blocked --> void: 管理端作廢或改派
-    failed --> void: 管理端作廢
+    audit_failed --> void: 改派接續（管理端或代理）
+    blocked --> void: 改派接續（管理端或代理）或作廢
+    failed --> void: 改派接續（管理端或代理）或作廢
     closed --> [*]
     void --> [*]
 ```
@@ -69,6 +70,12 @@ stateDiagram-v2
 
 agent 的私鑰不要讓 agent 的 LLM 讀得到。建議做法見 `LEDGER.zh-TW.md` 第 1 節：金鑰放在另一個系統帳號底下，agent 只能透過一支只簽固定格式的小程式請它簽。
 
+## 資料放在哪裡
+
+- D1：傳票、戳記、公鑰、警報、代理紀錄，以及稽核對「某 commit 的產出」的判定（sha256、大小、哪些規則過了，存 30 天）。
+- 產出和傳票檔的內容只留在你的 repo。稽核每次用唯讀 token 讀，讀完就丟，不存進 D1，也不進 Cloudflare 快取。
+- 私鑰只在 agent 自己的主機上，帳本只有公鑰。
+
 ## 測試
 
 **需要 Node 22 以上**（用內建的 `node:sqlite`），不用另外裝套件。
@@ -77,7 +84,7 @@ agent 的私鑰不要讓 agent 的 LLM 讀得到。建議做法見 `LEDGER.zh-TW
 node --no-warnings test/ledger.test.mjs
 ```
 
-用 `node:sqlite` 假裝 D1、本機金鑰假裝 Access、記憶體假裝 GitHub，74 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理）。
+用 `node:sqlite` 假裝 D1、本機金鑰假裝 Access、記憶體假裝 GitHub，82 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理）。
 
 ## 目錄
 
