@@ -66,9 +66,16 @@ while [ -s "$SPOOL" ]; do
   while IFS=$'\t' read -r akey arule amsg acount; do
     [ -n "$akey" ] || continue
     grep -qxF -- "$akey#$acount" "$SEEN" 2>/dev/null && continue
-    printf '%s#%s\n' "$akey" "$acount" >>"$SEEN"
-    log "alert $akey"
-    [ -x "$ALERT" ] && "$ALERT" "audit-$arule" "$amsg" >/dev/null 2>&1
+    # notifiers often accept only lower-case types ([a-z0-9._-]); mark an alert seen only after it was forwarded,
+    # so a failed forward is retried when the Worker hands the alert back again
+    atype="audit-$(printf '%s' "$arule" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9._-' '-')"
+    if [ ! -x "$ALERT" ]; then log "alert-fwd-fail no-alert-script key=$akey"; continue; fi
+    "$ALERT" "$atype" "$amsg" >/dev/null 2>&1; arc=$?
+    if [ "$arc" -eq 0 ]; then
+      printf '%s#%s\n' "$akey" "$acount" >>"$SEEN"; log "alert $akey type=$atype"
+    else
+      log "alert-fwd-fail rc=$arc type=$atype key=$akey"
+    fi
   done < <(jq -r '.alerts[]? | [.key, .rule, .message, (.count|tostring)] | @tsv' <<<"$json")
 done
 [ -f "$SEEN" ] && [ "$(wc -l <"$SEEN")" -gt 500 ] && { tail -n 300 "$SEEN" >"$SEEN.tmp" && mv "$SEEN.tmp" "$SEEN"; }
