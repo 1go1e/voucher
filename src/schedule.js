@@ -15,6 +15,8 @@ const FINISHED = ['closed', 'void'];
 
 export function parseSchedule(s) {
   if (s == null) return null;
+  // an MCP client that still holds the old tool list sends the object as a JSON string
+  if (typeof s === 'string') { try { s = JSON.parse(s); } catch { throw new Error('schedule: {at, days?, skip_if_open?, paused?}'); } }
   if (typeof s !== 'object' || Array.isArray(s)) throw new Error('schedule: {at, days?, skip_if_open?, paused?}');
   const at = (Array.isArray(s.at) ? s.at : [s.at]).map((t) => String(t));
   if (!at.length || at.length > 6 || !at.every((t) => TIME_RE.test(t))) throw new Error('schedule.at: one to six local times, HH:MM');

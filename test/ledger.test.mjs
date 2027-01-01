@@ -775,6 +775,8 @@ async function reaudit2(no) { const at0 = JSON.stringify(auditOf(no));
 // scheduled templates: the ledger issues a template voucher at set local times
 { assert.throws(() => parseSchedule({ at: '25:00' }), /schedule.at/); assert.throws(() => parseSchedule({ at: '09:00', days: [0] }), /schedule.days/);
   assert.deepEqual(parseSchedule({ at: ['18:00', '09:00', '09:00'] }), { at: ['09:00', '18:00'], skip_if_open: true, paused: false });
+  assert.deepEqual(parseSchedule('{"at":"08:23"}'), { at: ['08:23'], skip_if_open: true, paused: false }, 'a JSON string is accepted');
+  assert.throws(() => parseSchedule('08:23'), /schedule:/);
   // UTC+8: 09:00 local is 01:00Z
   const s9 = parseSchedule({ at: '09:00' });
   assert.equal(dueSlot(s9, Date.parse('2027-01-05T00:59:00Z')), null, 'not yet');
