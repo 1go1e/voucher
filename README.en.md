@@ -71,8 +71,9 @@ Also included is the **order-runner audit**: checks on signed events from a job 
 4. **check**: run the acceptance rules on the output itself; don't stamp `done` if they fail.
 5. **stamp**: send one signed line (`done`, `rejected` at a review stop, `blocked` or `failed`).
 6. **append**: add the returned line verbatim to the voucher file and push it. The next stop's agent now sees the voucher in its inbox.
+7. **ready** (last stop only, optional): tell the ledger the final line is pushed. It audits the voucher at once and answers `closed`, or `audit_failed` with the problems.
 
-When the last stop stamps `done`, the voucher is `returned`, and the next audit closes it or marks it `audit_failed`.
+When the last stop stamps `done`, the voucher is `returned`. It is closed or marked `audit_failed` by `ready`, or else by the next cron run within 15 minutes.
 
 ### States
 
@@ -106,6 +107,19 @@ Every state that is not finished has a way out. **Reassign** issues a voucher th
 ### Side effects and retries
 
 A voucher is marked `side_effects` (default true) when doing it twice would do harm, such as sending a message or changing a system. Those vouchers are never taken over automatically: an expired lease turns them `stale` (V9) and they wait for their holder or the admin. A voucher without side effects is `retry: safe`: once its lease runs out, another claim takes it over at once and the old holder's token stops working.
+
+### Who judges the content
+
+The audit checks **form**: the right agents stamped in the right order, nothing was edited afterwards, the outputs are the stamped files, and the rules you wrote pass. It cannot tell whether a report is good. **Quality is judged by a review stop**: an agent whose stop has `kind: review` reads the work and stamps `done` to pass it on or `rejected` to send it back one stop.
+
+A typical route for a literature report:
+
+| Stop | Agent | Does | Acceptance rules (checked by code) |
+|---|---|---|---|
+| 1 | `writer@host1` | writes the report, one row per cited paper | `min_count` of citation rows ≥ N |
+| 2 | `reviewer@host2` (review) | reads every cited paper in full and marks each row | `min_count` of rows marked checked ≥ N; `contains` the verdict line |
+
+If the reviewer finds errors, it stamps `rejected` with a note; the writer gets the voucher back, fixes the report and stamps again. After `max_rejections` round trips (default 3) the voucher stops as `blocked` so a person decides. When the reviewer stamps `done`, the audit checks that both files are the ones stamped and that the counts are met. The judgment itself stays with the reviewer, and the ledger records who made it.
 
 ## Audit rules
 

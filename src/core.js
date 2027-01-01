@@ -70,7 +70,7 @@ const REASONS = [
   [/^executors|^agents only|^agents may not|^agent may not hold|^must hold the parent/, 'not_allowed'],
   [/^not the deputy|^deputy mode is not active|^the deputy may not|reassigned by the deputy|^deputy limit/, 'deputy_refused'],
   [/^no open .* alert|alert for .* is not 30 minutes|^no such open alert/, 'deputy_refused'], [/^op must be/, 'bad_op'],
-  [/^until must be|^standby is limited|^not on standby/, 'bad_standby'], [/^no such (voucher|template)/, 'not_found'],
+  [/^until must be|^standby is limited|^not on standby/, 'bad_standby'], [/^no such (voucher|template)/, 'not_found'], [/ready is for|^only the last stop/, 'not_ready'], [/^audited less than a minute/, 'too_soon'],
   [/printable ASCII/, 'bad_field'],
   // admin side
   [/^route/, 'bad_route'], [/^(accept|min_bytes|contains|min_count)/, 'bad_accept'], [/^(subject|body)/, 'bad_body'],

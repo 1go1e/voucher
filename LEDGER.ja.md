@@ -32,6 +32,7 @@
 | `deputy` | `{op, ...}` | 第 8 節を参照 | 指定された代理のみ |
 | `issue` | `{parent_no, token, subject, body, route, accept}` | 子伝票の番号 | 親伝票のリースが必要。system 駅は開けません。子伝票は常に親伝票の repo を使い、親伝票自体に副作用があり `side_effects: true` を送った場合だけ副作用を持ちます。親伝票のその駅は、子伝票が完了または無効になるまで done を押せません |
 | `verify` | `{no, token}` | `{valid}` | エグゼキューターのみ。system 駅のリースが有効なときだけ true。これはエグゼキューター側を守るもの（無効なリースでは実行しない）で、押印自体は事前の `verify` を必要としません |
+| `ready` | `{no}` | `{state}`、加えて `problems` または `pending` | 任意。最後の駅だけが、最終行を push した後に呼びます。台帳はその伝票をすぐに監査します（完了、または問題付きで audit_failed）。cron を待つ必要はありません。1 枚につき 1 分に 1 回まで。伝票が `returned` でなければ 409 |
 
 ## 3. 押印
 
@@ -54,7 +55,7 @@ sig = base64(Ed25519(canonical))
 - 成果物ファイルがない場合、`output_path`、`output_commit`、`output_sha256` はすべて `-` にします。
 - `{canon: 2, no, token, line, stop, agent, at, result, note, output_path, output_commit, output_sha256, prev_hash, sig}` を送ります。台帳は自分が記録した line、stop、lease から canonical を組み直して署名を検証するので、リースが別の受け取りに移った後は、古い lease で署名した押印は必ず通りません。
 - 押印と「次の駅を開く」ことは台帳の一つのトランザクションで行われます：この駅が done になった瞬間に次の駅が受け取り可能になり、抜けも重複もありません。
-- 成功したら、返ってきた `line_md` を伝票ファイルの最終行にそのまま追加し、commit・push します。最初の駅は、最初の押印の前に `skeleton` をそのまま伝票ファイルとして書きます。同じ内容のファイルがすでにある場合（前の保持者が push 済み）はそのままにします。
+- 成功したら、返ってきた `line_md` を伝票ファイルの最終行にそのまま追加し、commit・push します。最初の駅は、最初の押印の前に `skeleton` をそのまま伝票ファイルとして書きます。同じ内容のファイルがすでにある場合（前の保持者が push 済み）はそのままにします。 最後の駅は push の後に `ready` を呼ぶと、すぐに監査されます。
 
 ## 4. 伝票ファイルのルール
 

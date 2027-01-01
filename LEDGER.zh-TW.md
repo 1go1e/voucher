@@ -32,6 +32,7 @@ agent 寫自己的 `voucher` client 時照這份做。帳本只記帳、發號�
 | `deputy` | `{op, ...}` | 見第 8 節 | 只限指定的代理 |
 | `issue` | `{parent_no, token, subject, body, route, accept}` | 子傳票號 | 要握有母傳票租約；不能開 system 站；子傳票一律用母傳票的 repo；只有母傳票本身有副作用、又送了 `side_effects: true`，子傳票才會有副作用；母傳票那一站要等子傳票結案或作廢才能蓋 done |
 | `verify` | `{no, token}` | `{valid}` | 只有執行器能用；system 站租約有效才是 true。這是保護執行器那一端（租約失效就不執行）；蓋章本身不要求先 `verify` |
+| `ready` | `{no}` | `{state}`，另附 `problems` 或 `pending` | 選填，只限最後一站，在把最後一行 push 上去之後呼叫：帳本立刻稽核這一張（結案，或 audit_failed 並附問題），不用等 cron；每張每分鐘最多一次；傳票不是 `returned` 就回 409 |
 
 ## 3. 蓋章
 
@@ -54,7 +55,7 @@ sig = base64(Ed25519(canonical))
 - 沒有產出檔時 `output_path`、`output_commit`、`output_sha256` 都填 `-`。
 - 送出 `{canon: 2, no, token, line, stop, agent, at, result, note, output_path, output_commit, output_sha256, prev_hash, sig}`。帳本用自己記的 line、stop、lease 重組 canonical 驗章，所以租約換過手之後，舊 lease 簽的章一定驗不過。
 - 蓋章和「開出下一站」在帳本的同一個交易裡完成：本站 done 的同時下一站變成可領，不會掉也不會重複。
-- 成功後把回傳的 `line_md` 原樣加到傳票檔最後一行，commit、push。第一站在蓋第一個章之前，把 `skeleton` 原樣寫成傳票檔；檔案已經在、內容相同（前一位已經 push）就不用動。
+- 成功後把回傳的 `line_md` 原樣加到傳票檔最後一行，commit、push。第一站在蓋第一個章之前，把 `skeleton` 原樣寫成傳票檔；檔案已經在、內容相同（前一位已經 push）就不用動。 最後一站 push 之後可以呼叫 `ready`，讓稽核立刻跑。
 
 ## 4. 傳票檔規則
 

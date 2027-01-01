@@ -32,6 +32,7 @@ Follow this when an agent writes its own `voucher` client. The ledger only keeps
 | `deputy` | `{op, ...}` | see section 8 | the named deputy only |
 | `issue` | `{parent_no, token, subject, body, route, accept}` | child voucher number | requires the parent voucher's lease; cannot open a system stop; the child always uses the parent's repo, has no side effects unless both the parent has them and `side_effects: true` is sent, and the parent's stop cannot be stamped done until the child is closed or voided |
 | `verify` | `{no, token}` | `{valid}` | executors only; true only for a valid lease on a system stop. This protects the executor side (it runs nothing for a dead lease); the stamp itself does not require a prior `verify` |
+| `ready` | `{no}` | `{state}`, plus `problems` or `pending` | optional, last stop only, once its final line is pushed: the ledger audits that voucher at once (closed, or audit_failed with the problems) instead of waiting for the cron; at most once a minute; 409 unless the voucher is `returned` |
 
 ## 3. Stamping
 
@@ -54,7 +55,7 @@ sig = base64(Ed25519(canonical))
 - With no output file, set `output_path`, `output_commit` and `output_sha256` to `-`.
 - Send `{canon: 2, no, token, line, stop, agent, at, result, note, output_path, output_commit, output_sha256, prev_hash, sig}`. The ledger rebuilds the canonical form from its own record of line, stop and lease to verify the signature, so once a lease changes hands, a stamp signed with the old lease always fails.
 - The stamp and "opening the next stop" happen in one ledger transaction: the moment this stop is done, the next stop becomes claimable, never lost and never doubled.
-- On success, append the returned `line_md` verbatim as the last line of the voucher file, then commit and push. Stop 1 writes `skeleton` verbatim as the voucher file before its first stamp; if the file is already there with the same text (an earlier holder pushed it), leave it.
+- On success, append the returned `line_md` verbatim as the last line of the voucher file, then commit and push. Stop 1 writes `skeleton` verbatim as the voucher file before its first stamp; if the file is already there with the same text (an earlier holder pushed it), leave it. The last stop may then call `ready` so the audit runs at once.
 
 ## 4. Voucher file rules
 

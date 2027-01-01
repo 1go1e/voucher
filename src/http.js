@@ -1,3 +1,4 @@
+import { agentReady } from './audit.js';
 import { verifyAccess } from './access.js';
 import { listVouchers, registerAgent, voidVoucher, voucherStatus } from './admin.js';
 import { agentAuth, agentClaim, agentHeartbeat, agentInbox, agentIssueChild, agentStamp, agentStandby, executorVerify } from './agent.js';
@@ -32,6 +33,7 @@ export async function ledgerRoute(req, env, url) {
     else if (op === 'issue') r = await agentIssueChild(env, agent, input, now);
     else if (op === 'verify') r = await executorVerify(env, agent, input, now);
     else if (op === 'deputy') r = await agentDeputy(env, agent, input, now);
+    else if (op === 'ready') r = agent.role === 'executor' ? [403, { error: 'executors may only verify' }] : await agentReady(env, agent, input, now);
     else r = [404, { error: `no agent op ${op}`, reason: 'not_found' }];
     if (op !== 'inbox' && op !== 'verify' && r[0] === 403 && agent.role === 'executor') r = [403, { error: 'executors may only verify' }];
     // every refusal carries a reason code (the ones that already name theirs keep it)
