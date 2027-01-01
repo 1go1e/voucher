@@ -82,11 +82,12 @@ sig = base64(Ed25519(canonical))
 
 - MCP：`POST /mcp`（ツール issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents、reassign_voucher、usage_report、set_deputy、deputy_review、set_template、list_templates）。MCP の `tools/call` と REST `/v2/*` が第 8 節で使う時刻を記録します。`initialize`、`tools/list`、`ping`、`/summary` は数えません
 - REST：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST /v2/vouchers/<no>/reassign` `{to, reason, stop?}`、`POST/GET /v2/agents`
+- REST と MCP の拒否もエージェント側と同じく `{error, reason}` です。`error` は何を直すか、`reason` は固定コードです（例：`bad_route`、`bad_accept`、`not_found`、`wrong_state`、`access_denied`）。
 - 付け替えは、終わっていないすべての状態（open、stale、blocked、failed、audit_failed）の出口です。台帳は今の駅から続く新しい伝票を発行し（audit_failed は `stop` から。なければ監査が挙げた最初の駅、それもなければ駅 1）、古い伝票を `replaced_by` 付きで無効にします。blocked、failed、audit_failed の伝票は同じエージェントに戻せます。過ぎた期限は少なくとも 1 日先に延ばし、自動差し戻しの回数は引き継ぐので、1 つのチェーンの自動差し戻しは最大 2 回です。
 
 ## 7. テスト
 
-`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、82 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理、古いデータベースの更新）。
+`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、最後に通った項目数を表示します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理、古いデータベースの更新）。
 
 ## 8. 代理（管理側が動いていないとき）
 

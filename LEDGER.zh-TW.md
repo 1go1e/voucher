@@ -82,11 +82,12 @@ sig = base64(Ed25519(canonical))
 
 - MCP：`POST /mcp`（工具 issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents、reassign_voucher、usage_report、set_deputy、deputy_review、set_template、list_templates）。MCP 的 `tools/call` 和 REST `/v2/*` 會記下第 8 節用到的時間；`initialize`、`tools/list`、`ping` 和 `/summary` 不算
 - REST：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST /v2/vouchers/<no>/reassign` `{to, reason, stop?}`、`POST/GET /v2/agents`
+- REST 和 MCP 的拒絕也和 agent 端一樣是 `{error, reason}`：`error` 說明要修什麼，`reason` 是固定代碼（例如 `bad_route`、`bad_accept`、`not_found`、`wrong_state`、`access_denied`）。
 - 改派是所有還沒結束的狀態的出口：open、stale、blocked、failed、audit_failed。帳本開一張從目前那站接續的新傳票（audit_failed 從 `stop` 開始；沒給就從稽核點名的第一站，再沒有就從第 1 站），舊的作廢並記 `replaced_by`。blocked、failed、audit_failed 的傳票可以交回同一位 agent。已經過期的期限會延到至少一天後，自動退回次數會帶過去，所以同一條鏈最多只會自動退回 2 次。
 
 ## 7. 測試
 
-`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，82 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理、舊資料庫升級）。
+`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，最後印出通過幾項（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理、舊資料庫升級）。
 
 ## 8. 代理（管理端沒動靜時）
 

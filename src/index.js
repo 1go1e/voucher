@@ -13,7 +13,7 @@ export default {
     if (url.pathname === '/health' && req.method === 'GET') return new Response('ok\n');
     if (url.pathname === '/ingest' && req.method === 'POST') return ingest(req, env);
     if (url.pathname === '/summary' && req.method === 'GET') {
-      if (!(await verifyAccess(req, env))) return json({ error: 'forbidden' }, 403);
+      if (!(await verifyAccess(req, env))) return json({ error: 'Cloudflare Access sign-in required', reason: 'access_denied' }, 403);
       return summary(env);
     }
     if (url.pathname.startsWith('/v2/') || url.pathname === '/mcp') return ledgerRoute(req, env, url);

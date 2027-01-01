@@ -82,11 +82,12 @@ Automatic return: when a voucher without side effects has failed its audit for 2
 
 - MCP: `POST /mcp` (tools issue_voucher, voucher_status, list_vouchers, void_voucher, register_agent, set_agent_enabled, list_agents, reassign_voucher, usage_report, set_deputy, deputy_review, set_template, list_templates). MCP `tools/call` and REST `/v2/*` calls record the time that section 8 uses; `initialize`, `tools/list`, `ping` and `/summary` do not
 - REST: `POST/GET /v2/vouchers`, `GET /v2/vouchers/<no>`, `POST /v2/vouchers/<no>/void`, `POST /v2/vouchers/<no>/reassign` `{to, reason, stop?}`, `POST/GET /v2/agents`
+- Every refusal, REST or MCP, is `{error, reason}` like the agent side: `error` says what to fix, `reason` is a stable code (for example `bad_route`, `bad_accept`, `not_found`, `wrong_state`, `access_denied`).
 - Reassign is the way out of every unfinished state: open, stale, blocked, failed and audit_failed. It issues a voucher that continues from the current stop (for audit_failed: `stop` if given, else the first stop the audit named, else stop 1) and voids the old one with `replaced_by`. A blocked, failed or audit_failed voucher may go back to the same agent. A deadline already past is moved to at least a day ahead, and the automatic-return count carries over, so a chain never gets more than 2 automatic returns.
 
 ## 7. Tests
 
-`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 82 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy, upgrading an older database).
+`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; it prints how many checks passed (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy, upgrading an older database).
 
 ## 8. Deputy (when the admin side is quiet)
 

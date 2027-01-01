@@ -78,7 +78,7 @@ async function mcp(method, params, id = 1) {
 async function tool(name, args) {
   const [st, r] = await mcp('tools/call', { name, arguments: args });
   assert.equal(st, 200);
-  if (r.result.isError) return { error: r.result.content[0].text };
+  if (r.result.isError) return JSON.parse(r.result.content[0].text);
   return JSON.parse(r.result.content[0].text);
 }
 const keys = {};
@@ -638,6 +638,22 @@ async function reaudit2(no) { const at0 = JSON.stringify(auditOf(no));
   for (let i = 0; i < 12 && env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(Q.no).state === 'returned'; i++) { advance(15 * 60 * 1000); const q = []; await worker.scheduled({}, broken, { waitUntil: (x) => q.push(x) }); console.log = () => {}; await Promise.all(q); console.log = log; }
   assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(Q.no).state, 'closed');
   ok('the ledger audit still runs when the order-runner part of the cron throws'); }
+
+{ // every refusal, admin side (REST and MCP) and agent side, carries a reason code beside the message
+  let r = await tool('issue_voucher', { subject: 'x', body: 'x', route: [] }); assert.equal(r.reason, 'bad_route'); assert.match(r.error, /1-8 stops/);
+  r = await tool('issue_voucher', { subject: 'x', body: 'x', route: [{ agent: 'writer@host1' }], accept: { 1: [{ type: 'nope' }] } }); assert.equal(r.reason, 'bad_accept');
+  r = await tool('voucher_status', { no: 'V-20990101-00001' }); assert.equal(r.reason, 'not_found');
+  r = await tool('no_such_tool', {}); assert.equal(r.reason, 'unknown_tool');
+  r = await tool('register_agent', { id: 'Bad Id', pubkey: 'x' }); assert.equal(r.reason, 'bad_agent_id');
+  let [st, j] = await claude('/v2/vouchers', 'POST', { subject: 'x', body: 'x', route: [{ agent: 'nobody' }] }); assert.equal(st, 400); assert.equal(j.reason, 'bad_route');
+  [st, j] = await claude('/v2/vouchers/V-20990101-00001'); assert.equal(st, 404); assert.equal(j.reason, 'not_found');
+  [st, j] = await claude('/v2/nowhere'); assert.equal(st, 404); assert.equal(j.reason, 'not_found');
+  const rr = await worker.fetch(new Request(BASE + '/v2/vouchers'), env); assert.equal(rr.status, 403); assert.equal((await rr.json()).reason, 'access_denied');
+  const X = await tool('issue_voucher', { subject: 'reasons', body: 'x', route: [{ agent: 'writer@host1' }] });
+  [st, j] = await agent('reviewer@host2', 'claim', { no: X.no }); assert.equal(st, 409); assert.equal(j.reason, 'not_your_turn');
+  [st, j] = await agent('writer@host1', 'heartbeat', { no: X.no, token: 'x' }); assert.equal(j.reason, 'lease_not_held');
+  [st, j] = await agent('writer@host1', 'nope', {}); assert.equal(st, 404); assert.equal(j.reason, 'not_found');
+  ok('admin (REST, MCP) and agent refusals all carry a reason code'); }
 
 // every door the deputy key could knock on, tried in turn
 { const OPS = ['alerts', 'note', 'resume', 'reassign', 'issue_template', 'no-such-op'];
