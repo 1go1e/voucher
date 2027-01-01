@@ -120,3 +120,10 @@ A template registered with `set_template` may carry `schedule: {at, days, skip_i
 ## 10. Advice on alerts
 
 Each open alert in `/summary`, and in the deputy's `alerts`, carries `suggest`: one line on what could be done about it (for example, reassign for V8). It is advice only; nothing acts on it.
+
+## 11. Output file names (naming fence)
+
+A target repo can declare its own naming rules in `tools/naming-rules.json` on its default branch: `md_suffixes` (allowed class letters, for example `["A","D"]`), `md_name` (a regex for the file name with a named group `x` for the class letter; Python's `(?P<x>…)` is accepted) and `md_exempt` (path regexes that need no suffix).
+- When a `done` stamp names a `.md` output in that repo, the file name must match `md_name` and its class letter must be in `md_suffixes`; otherwise the stamp is refused with reason `bad_output_name`, and nothing is written.
+- A repo without the file is not checked. Other file types are not checked. The rules are cached for 10 minutes.
+- A GitHub error while reading the rules never blocks a stamp; the audit still checks the output itself.

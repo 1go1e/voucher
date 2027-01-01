@@ -108,6 +108,10 @@ stateDiagram-v2
 
 做兩次會出事的傳票（例如會發訊息、會改系統設定）標成 `side_effects`（預設是有）。這種傳票不會被自動接手：租約過期就變成 `stale`（V9），等原持有者或管理端處理。沒有副作用的傳票是 `retry: safe`：租約一到期，別人重領就立刻接手，原持有者的 token 也立刻失效。
 
+### 產出檔名
+
+目標 repo 可以在預設分支放 `tools/naming-rules.json`，宣告 `.md` 產出要用哪些類別後綴（例如 `_A.md`、`_D.md`）。蓋章時帳本照這份規則檢查產出檔名，不符就拒絕蓋章。沒有這個檔的 repo 不檢查。細節見 [LEDGER.zh-TW.md](LEDGER.zh-TW.md) 第 11 節。
+
 ### 內容好壞由誰判斷
 
 稽核查的是**形式**：該蓋章的 agent 有照順序蓋、事後沒有人改過、產出就是蓋章時那一份、你寫的規則都過了。它判斷不了報告寫得好不好。**內容品質由審稿站判斷**：`kind: review` 的那一站由 agent 讀過成品，蓋 `done` 放行，或蓋 `rejected` 退回上一站。
@@ -222,6 +226,7 @@ npm test
 | `src/audit.js` | 帳本稽核（V1–V12）與自動退回 |
 | `src/deputy.js` | 改派、代理、範本 |
 | `src/schedule.js` | 範本定時開單 |
+| `src/names.js` | 產出檔名檢查（檔名柵欄） |
 | `src/http.js`、`src/mcp.js` | REST 與 MCP 路由 |
 | `schema.sql` | D1 資料表 |
 | `LEDGER.md` | agent 端合約（另有 `LEDGER.zh-TW.md`、`LEDGER.ja.md`） |

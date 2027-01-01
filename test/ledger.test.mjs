@@ -7,6 +7,7 @@ import worker from '../src/index.js';
 import { stable, stampCanonical } from '../src/ledger-base.js';
 import { ghFile, ownerTokenName, tokenFor } from '../src/github.js';
 import { dueSlot, parseSchedule } from '../src/schedule.js';
+import { resetNameRules } from '../src/names.js';
 
 const here = new URL('..', import.meta.url);
 const subtle = crypto.subtle;
@@ -776,6 +777,24 @@ async function reaudit2(no) { const at0 = JSON.stringify(auditOf(no));
   assert.deepEqual(Object.keys(row).sort(), ['at_ms', 'fails', 'key', 'manual', 'sha256', 'size']); assert.ok(!JSON.stringify(row).includes('no match here'));
   assert.match(JSON.parse(env.DB.raw.prepare('SELECT audit FROM vouchers WHERE no=?').get(t.no).audit).problems[0], /does not contain "needle"/);
   ok('verdict cache: an output at a commit is read once, no file content is kept, the voucher file is read every audit'); }
+
+// naming fence: a repo's tools/naming-rules.json decides which .md output names a stamp may carry
+{ repoFiles.set('tools/naming-rules.json@HEAD', JSON.stringify({ md_suffixes: ['A', 'D'],
+    md_name: '^[0-9]{8}-[0-9]{4}_[a-z0-9][a-z0-9-]*_[^/]+_(?P<x>[A-Z])\\.md$', md_exempt: ['(^|/)README\\.md$'] }));
+  resetNameRules();
+  const { c } = await oneStop('naming fence', { 1: [{ type: 'exists' }] });
+  const bad = { path: 'out/2027-01/20270102-0900_writer_brief_H.md', commit: 'aaa1111bbb', text: 'x' };
+  let [st, r] = await stamp('writer@host1', c, { output: bad }); assert.equal(st, 400); assert.equal(r.reason, 'bad_output_name'); assert.match(r.error, /A\/D/);
+  [st, r] = await stamp('writer@host1', c, { output: { ...bad, path: 'out/2027-01/20270102-0900_writer_brief.md' } }); assert.equal(st, 400); assert.equal(r.reason, 'bad_output_name');
+  [st] = await stamp('writer@host1', c, { output: { ...bad, path: 'out/README.md' } }); assert.equal(st, 200, 'exempt name passes');
+  const { c: c2 } = await oneStop('naming fence 2', { 1: [{ type: 'exists' }] });
+  [st] = await stamp('writer@host1', c2, { output: { ...bad, path: 'out/2027-01/20270102-0900_writer_brief_A.md' } }); assert.equal(st, 200, '_A passes');
+  const { c: c3 } = await oneStop('naming fence 3', { 1: [{ type: 'exists' }] });
+  [st] = await stamp('writer@host1', c3, { output: { ...bad, path: 'out/data.json' } }); assert.equal(st, 200, 'non-.md outputs are not checked here');
+  repoFiles.delete('tools/naming-rules.json@HEAD'); resetNameRules();
+  const { c: c4 } = await oneStop('no rules', { 1: [{ type: 'exists' }] });
+  [st] = await stamp('writer@host1', c4, { output: bad }); assert.equal(st, 200, 'a repo without rules is not checked');
+  ok('naming fence: wrong or missing class suffix refused, exempt and _A pass, no rules file means no check'); }
 
 // scheduled templates: the ledger issues a template voucher at set local times
 { assert.throws(() => parseSchedule({ at: '25:00' }), /schedule.at/); assert.throws(() => parseSchedule({ at: '09:00', days: [0] }), /schedule.days/);

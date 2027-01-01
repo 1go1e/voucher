@@ -3,6 +3,7 @@ import { confGet, deputyState } from './deputy.js';
 import { issueVoucher, logEvent, parseRoute } from './issue.js';
 import { ASCII_RE, LEASE_MS, LEDGER_SKEW_MS, MAX_STANDBY_MS, PRIORITIES, RESULTS, VOUCHER_RE, leaseDead, localIso, mdCell, nowIso, randomToken, stampCanonical, verifyEd25519 } from './ledger-base.js';
 import { raise } from './orders.js';
+import { outputNameProblem } from './names.js';
 
 // ---------------------------------------------------------------- agent requests (Ed25519, no Access)
 // Returns { row } or { fail: {...} }. A refusal names the step that failed, so an agent can fix its own
@@ -191,6 +192,8 @@ export async function agentStamp(env, agent, input, now) {
   if (st.result === 'done' && st.output_path !== '-') {
     if (!/^[A-Za-z0-9_.-][A-Za-z0-9_.\/-]{0,199}$/.test(st.output_path) || st.output_path.includes('..')) return [400, { error: 'bad output_path' }];
     if (!/^[0-9a-f]{7,40}$/.test(st.output_commit) || !/^[0-9a-f]{64}$/.test(st.output_sha256)) return [400, { error: 'output needs commit and sha256' }];
+    const nameProblem = await outputNameProblem(env, v.repo, st.output_path);
+    if (nameProblem) return [400, { error: nameProblem, reason: 'bad_output_name' }];
   }
   if (st.prev_hash !== v.last_hash) return [409, { error: 'prev_hash does not match the last stamp', expected: v.last_hash }];
   const canonical = stampCanonical(st);
