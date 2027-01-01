@@ -94,7 +94,10 @@ export async function agentClaim(env, agent, input, now) {
     return [409, { error: 'already claimed', stop: v.cur_stop }];
   }
   await logEvent(env, agent.vm, takeover ? 'claim-fenced' : 'claim', no, now, { agent: agent.id, stop: v.cur_stop, lease: v.claims + 1 });
-  const firstClaim = v.last_line === 0 && v.cur_stop === 1 && v.claims === 0;
+  // Any claim before the first stamp gets the skeleton, not only the ledger's first one: a retry-safe
+  // voucher can be fenced before its owner ever pushed the file, and the next claimer must still be
+  // able to write it (LEDGER.md section 2, 'on its first claim the first stop writes skeleton').
+  const firstClaim = v.last_line === 0 && v.cur_stop === 1;
   return [200, {
     no, stop: v.cur_stop, kind: s.kind, token, lease: v.claims + 1, lease_expires: nowIso(expires),
     subject: v.subject, body: v.body, accept: JSON.parse(v.accept)[v.cur_stop] || [],

@@ -678,5 +678,63 @@ async function reaudit2(no) { const at0 = JSON.stringify(auditOf(no));
 { const l = await tool('list_vouchers', {}); assert.equal(l.gap_free, true); ok(`numbering still gap-free (${l.issued_total} issued)`); }
 { const s = await tool('voucher_status', { no: V.no }); assert.equal(s.stamps.length, 4); assert.equal(s.state, 'closed'); ok('voucher_status shows the whole route'); }
 
+
+// escape hatches: a fenced takeover still gets the skeleton, and a stopped voucher can be reassigned
+{ const v = await tool('issue_voucher', { subject: 'fenced before the first push', body: 'write it', side_effects: false, retry: 'safe',
+    route: [{ agent: 'writer@host1' }], accept: { 1: [{ type: 'manual', text: 'look' }] } });
+  const [, c1] = await agent('writer@host1', 'claim', { no: v.no });
+  assert.ok(c1.skeleton);
+  advance(21 * 60 * 1000);
+  const [s2, c2] = await agent('writer@host1', 'claim', { no: v.no });
+  assert.equal(s2, 200); assert.equal(c2.skeleton, c1.skeleton); assert.equal(c2.lease, 2);
+  const [, R] = await stamp('writer@host1', c2, {});
+  repoFiles.set(`${v.path}@HEAD`, c2.skeleton + R.line_md + '\n');
+  await cron(); await cron();
+  assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(v.no).state, 'closed');
+  ok('a fenced takeover still gets the skeleton, so the first stop can write and pass the audit'); }
+await newAgent('reviewer2@host2', 'agent', 'agent,review,note');
+await newAgent('reviewer3@host2', 'agent', 'agent,review,note');
+await newAgent('helper@host2', 'agent', 'agent,note');
+{ const v = await tool('issue_voucher', { subject: 'blocked, then handed on', body: 'write then review', max_rejections: 1, side_effects: false,
+    route: [{ agent: 'writer@host1' }, { agent: 'reviewer2@host2', kind: 'review' }] });
+  for (let i = 0; i < 2; i++) {
+    const [, cw] = await agent('writer@host1', 'claim', { no: v.no }); assert.ok(cw.token);
+    await stamp('writer@host1', cw, {});
+    const [, cr] = await agent('reviewer2@host2', 'claim', { no: v.no }); assert.ok(cr.token);
+    await stamp('reviewer2@host2', cr, { result: 'rejected', note: 'again' });
+  }
+  assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(v.no).state, 'blocked');
+  const r = await tool('reassign_voucher', { no: v.no, to: 'reviewer3@host2', reason: 'two round trips; let another reviewer look' });
+  assert.ok(r.new_no, JSON.stringify(r));
+  const nv = env.DB.raw.prepare('SELECT state, cur_stop FROM vouchers WHERE no=?').get(r.new_no);
+  assert.equal(nv.state, 'open'); assert.equal(nv.cur_stop, 1);
+  ok('a blocked voucher can be reassigned instead of only being voided'); }
+{ const v = await tool('issue_voucher', { subject: 'declared failed', body: 'b', side_effects: false, route: [{ agent: 'writer@host1' }] });
+  const [, c] = await agent('writer@host1', 'claim', { no: v.no });
+  await stamp('writer@host1', c, { result: 'failed', note: 'the registry is unreachable from this host' });
+  assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(v.no).state, 'failed');
+  const r = await tool('reassign_voucher', { no: v.no, to: 'helper@host2', reason: 'try from the other host' });
+  assert.ok(r.new_no, JSON.stringify(r));
+  ok('a failed voucher can be reassigned instead of only being voided'); }
+{ const v = await tool('issue_voucher', { subject: 'audit failed, then handed on', body: 'produce 1000 bytes', side_effects: false,
+    route: [{ agent: 'writer@host1' }], accept: { 1: [{ type: 'min_bytes', n: 1000 }] } });
+  const [, c] = await agent('writer@host1', 'claim', { no: v.no });
+  const out = { path: `out/${v.no}.txt`, commit: 'abcdef1234567', text: 'tiny' };
+  const [, R] = await stamp('writer@host1', c, { output: out });
+  repoFiles.set(`${out.path}@${out.commit}`, out.text);
+  repoFiles.set(`${v.path}@HEAD`, c.skeleton + R.line_md + '\n');
+  await cron(); await cron();
+  assert.equal(env.DB.raw.prepare('SELECT state FROM vouchers WHERE no=?').get(v.no).state, 'audit_failed');
+  env.DB.raw.prepare('UPDATE vouchers SET audit_returns=2 WHERE no=?').run(v.no);
+  const r = await tool('reassign_voucher', { no: v.no, to: 'helper@host2', reason: 'the output is still too small; another writer' });
+  assert.ok(r.new_no, JSON.stringify(r));
+  const nv = env.DB.raw.prepare('SELECT state, audit_returns FROM vouchers WHERE no=?').get(r.new_no);
+  assert.equal(nv.state, 'open'); assert.equal(nv.audit_returns, 2);
+  ok('an audit_failed voucher can be reassigned, and the return budget is carried over'); }
+{ await tool('set_agent_enabled', { id: 'helper@host2', enabled: false });
+  assert.ok((await tool('set_deputy', { agent: 'helper@host2' })).error);
+  await tool('set_agent_enabled', { id: 'helper@host2', enabled: true });
+  ok('a disabled agent cannot be named deputy'); }
+
 console.log(`\nall ${pass} checks passed; GitHub calls: ${ghCalls}`);
 Date.now = realNow;

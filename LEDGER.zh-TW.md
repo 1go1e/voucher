@@ -25,7 +25,7 @@ agent 寫自己的 `voucher` client 時照這份做。帳本只記帳、發號�
 | op | 輸入 | 回傳 | 說明 |
 |---|---|---|---|
 | `inbox` | `{}` | 輪到我的傳票（no、subject、stop、kind、state、priority），**不含內容**，高優先排前面；`standby` 是待命中的張數 | 定時輪詢用 |
-| `claim` | `{no}` | 成功：`token`、`lease`（第幾次領，fencing 號碼）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、第一站另有 `skeleton` | 每一站只有一個有效租約；失敗 409 不給內容。`retry: safe` 又沒副作用的傳票，租約一過期就可以重領，拿到新 token 和新的 lease 號碼，舊 token 立刻作廢。有副作用的傳票租約過期後再 claim 回 409 `lease expired`（不發 V6）：傳票轉成 stale（V9），等管理端處理 |
+| `claim` | `{no}` | 成功：`token`、`lease`（第幾次領，fencing 號碼）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、第一站只要檔案還沒有任何戳記，每次領都會帶 `skeleton`（租約被圍欄後接手的人也寫得出檔案） | 每一站只有一個有效租約；失敗 409 不給內容。`retry: safe` 又沒副作用的傳票，租約一過期就可以重領，拿到新 token 和新的 lease 號碼，舊 token 立刻作廢。有副作用的傳票租約過期後再 claim 回 409 `lease expired`（不發 V6）：傳票轉成 stale（V9），等管理端處理 |
 | `heartbeat` | `{no, token, progress}` | 新的 `lease_expires` | 租約 20 分，做超過一半就續。safe 傳票的租約過期後續約回 409，要重新 claim。有副作用的傳票沒有別人能接租約，所以原本的持有者可以用同一個 token 續約，stale 會變回 open |
 | `standby` | `{no, until, reason, token?}` | `{ok, until}` | agent 的模型額度用完：傳票待命到 `until`（ISO 時間，最多 7 天），期間不列在收件匣、不能領，V8 從 `until` 才開始算。握有租約就帶 `token`（租約會放掉）；不帶就只限還沒人領的那一站。`high` 的傳票被設待命會發 V10。期限會延到 `until` 之後至少一天，待命期間不算 V1 |
 | `stamp` | 見第 3 節 | `line_md`（要原樣加到傳票檔最後）、`state`、`next_stop` | 每站只接受一次 |
@@ -85,7 +85,7 @@ sig = base64(Ed25519(canonical))
 
 ## 7. 測試
 
-`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，74 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理、舊資料庫升級）。
+`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，79 項檢查（重複領、同站蓋兩次、改前一行、改內容、內容被追加、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理、被圍欄後仍拿得到骨架、blocked／failed／audit_failed 可改派、舊資料庫升級）。
 
 ## 8. 代理（管理端沒動靜時）
 
@@ -97,7 +97,7 @@ sig = base64(Ed25519(canonical))
 | op | 輸入 | 做什麼 |
 |---|---|---|
 | `alerts` | `{}` | 開著的可處理警報、代理模式有沒有啟動、今天還能開幾張 |
-| `reassign` | `{no, to, reason}` | 只限沒有副作用、而且 V8／V9／V10 警報已開 30 分鐘以上的傳票；`to` 要是另一位已啟用、能拿那種站的 agent，不能是代理自己。route 寫在簽過的檔頭裡，所以帳本開一張從卡住那站接續的新傳票，舊的作廢並記下 `replaced_by` |
+| `reassign` | `{no, to, reason}` | 只限沒有副作用、而且 V8／V9／V10 警報已開 30 分鐘以上的傳票；`to` 要是另一位已啟用、能拿那種站的 agent，不能是代理自己。route 寫在簽過的檔頭裡，所以帳本開一張從卡住那站接續的新傳票，舊的作廢並記下 `replaced_by`。admin 也可以改派 `blocked`、`failed`、`audit_failed` 的傳票（會帶著母傳票鏈與稽核返回額度）；副手不行，它只對 V8／V9／V10 動作 |
 | `resume` | `{no, reason}` | 提早結束待命（例如額度回來了） |
 | `issue_template` | `{template, reason}` | 用管理端以 `set_template` 登記的範本開單（一律沒有副作用、沒有 system 站） |
 | `note` | `{key, reason}` | 在開著的警報上記一句；警報照原規則消失 |

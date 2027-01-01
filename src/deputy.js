@@ -1,7 +1,7 @@
 import { voidVoucher } from './admin.js';
 import { DAY } from './core.js';
 import { issueVoucher, logEvent, parseAccept, parseRoute } from './issue.js';
-import { DEPUTY_AFTER_MS, DEPUTY_DAILY, DEPUTY_RULES, MAX_VOUCHER_BODY, PRIORITIES, REASSIGN_RULES, TEMPLATE_RE, VOUCHER_RE, localIso, nowIso } from './ledger-base.js';
+import { DEPUTY_AFTER_MS, DEPUTY_DAILY, DEPUTY_RULES, MAX_VOUCHER_BODY, PRIORITIES, REASSIGNABLE_STATES, REASSIGN_RULES, TEMPLATE_RE, VOUCHER_RE, localIso, nowIso } from './ledger-base.js';
 
 // ---------------------------------------------------------------- deputy (admin unavailable)
 // When an actionable alert has been open for DEPUTY_AFTER_MS and nobody has called the admin side in that time,
@@ -78,7 +78,7 @@ export async function agentDeputy(env, agent, input, now) {
     if (!stuck) return [409, { error: `no open ${REASSIGN_RULES.join('/')} alert for ${no}` }];
     if (now - Date.parse(stuck.since) < DEPUTY_AFTER_MS) return [409, { error: `the ${stuck.rule} alert for ${no} is not 30 minutes old yet` }];
     const v = await env.DB.prepare('SELECT * FROM vouchers WHERE no=?').bind(no).first();
-    if (!v || !['open', 'stale'].includes(v.state)) return [409, { error: 'voucher not open' }];
+    if (!v || !REASSIGNABLE_STATES.includes(v.state)) return [409, { error: 'voucher is not reassignable' }];
     if (v.side_effects) return [403, { error: 'vouchers with side effects are not reassigned by the deputy' }];
     const to = String(input.to || '').toLowerCase();
     if (to === agent.id) return [403, { error: 'the deputy may not reassign to itself' }];
@@ -122,11 +122,12 @@ export async function reassignVoucher(env, by, v, to, reason, now) {
   try {
     nv = await issueVoucher(env, by, { subject: v.subject, body: `${note}\n\n${v.body}`, route: rest, accept, side_effects: !!v.side_effects,
       retry: v.retry, notify: !!v.notify, priority: v.priority, repo: v.repo, deadline: v.deadline_ms ? nowIso(v.deadline_ms) : undefined,
-      parent_no: v.parent_no, parent_stop: v.parent_stop }, now);
+      parent_no: v.parent_no, parent_stop: v.parent_stop, _audit_returns: v.audit_returns || 0 }, now);
   } catch (e) { return [400, { error: e.message }]; }
   const r = await env.DB.prepare(
-    "UPDATE vouchers SET state='void', lease_token=NULL, lease_agent=NULL, closed_ms=?, audit=? WHERE no=? AND state IN ('open','stale') AND cur_stop=? AND claims=?"
-  ).bind(now, JSON.stringify({ void_by: by, reason, replaced_by: nv.no }), no, v.cur_stop, v.claims).run();
+    `UPDATE vouchers SET state='void', lease_token=NULL, lease_agent=NULL, closed_ms=?, audit=?
+     WHERE no=? AND state IN (${REASSIGNABLE_STATES.map(() => '?').join(',')}) AND cur_stop=? AND claims=?`
+  ).bind(now, JSON.stringify({ void_by: by, reason, replaced_by: nv.no }), no, ...REASSIGNABLE_STATES, v.cur_stop, v.claims).run();
   if (r.meta.changes !== 1) {
     await voidVoucher(env, by, nv.no, `${no} changed while it was being reassigned`, now);
     return [409, { error: 'voucher changed while reassigning; nothing reassigned' }];
@@ -140,7 +141,7 @@ export async function adminReassign(env, email, input, now) {
   if (!VOUCHER_RE.test(no)) throw new Error('bad voucher no');
   if (!reason) throw new Error('reason required');
   const v = await env.DB.prepare('SELECT * FROM vouchers WHERE no=?').bind(no).first();
-  if (!v || !['open', 'stale'].includes(v.state)) throw new Error('voucher not open');
+  if (!v || !REASSIGNABLE_STATES.includes(v.state)) throw new Error('voucher is not reassignable');
   const r = await reassignVoucher(env, `claude:${email}`, v, to, reason, now);
   if (r[0] !== 200) throw new Error(r[1].error);
   return r[1];
@@ -151,8 +152,9 @@ export async function setDeputy(env, input, now) {
   if (input.agent !== undefined) {
     const id = input.agent ? String(input.agent).toLowerCase() : null;
     if (id) {
-      const a = await env.DB.prepare('SELECT role FROM agents WHERE id=?').bind(id).first();
+      const a = await env.DB.prepare('SELECT role, enabled FROM agents WHERE id=?').bind(id).first();
       if (!a || a.role !== 'agent') throw new Error('deputy must be a registered agent (not an executor)');
+      if (!a.enabled) throw new Error('deputy must be an enabled agent (a disabled agent cannot sign requests)');
     }
     await confSet(env, 'deputy_agent', id);
   }

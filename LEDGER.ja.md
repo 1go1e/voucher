@@ -25,7 +25,7 @@
 | op | 入力 | 戻り値 | 説明 |
 |---|---|---|---|
 | `inbox` | `{}` | 自分の番の伝票（no、subject、stop、kind、state、priority）、**本文は含まない**。優先度の高いものが先。`standby` は待機中の件数 | 定期ポーリング用 |
-| `claim` | `{no}` | 成功時：`token`、`lease`（何回目の受け取りか、fencing 番号）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、最初の駅では `skeleton` も | 各駅で有効なリースは一つだけ。失敗は 409 で本文は返りません。`retry: safe` で副作用のない伝票は、リースが切れたら受け取り直せ、新しい token と lease 番号が返り、古い token はすぐ無効になります。副作用のある伝票のリースが切れた後の claim は 409 `lease expired`（V6 は出ません）。伝票は stale（V9）になり、管理側の対応を待ちます |
+| `claim` | `{no}` | 成功時：`token`、`lease`（何回目の受け取りか、fencing 番号）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、最初の駅ではファイルに押印がまだ一つも無ければ受け取りのたびに `skeleton` も返ります（囲い込み後に引き継いだ担当者もファイルを書けます） | 各駅で有効なリースは一つだけ。失敗は 409 で本文は返りません。`retry: safe` で副作用のない伝票は、リースが切れたら受け取り直せ、新しい token と lease 番号が返り、古い token はすぐ無効になります。副作用のある伝票のリースが切れた後の claim は 409 `lease expired`（V6 は出ません）。伝票は stale（V9）になり、管理側の対応を待ちます |
 | `heartbeat` | `{no, token, progress}` | 新しい `lease_expires` | リースは 20 分。半分を過ぎたら更新します。safe 伝票のリースが切れた後の更新は 409 で、claim し直す必要があります。副作用のある伝票は他の誰もリースを取れないため、元の保持者は同じ token で更新を続けられ、stale は open に戻ります |
 | `standby` | `{no, until, reason, token?}` | `{ok, until}` | エージェントのモデル枠を使い切ったとき：伝票は `until`（ISO 時刻、最長 7 日先）まで待機し、受信箱に出ず、受け取れず、V8 は `until` から数え始めます。リースを持っていれば `token` を送ります（リースは解放されます）。なければ、まだ誰も受け取っていない駅に限ります。`high` の伝票を待機にすると V10 が出ます。期限は `until` の少なくとも 1 日後まで延び、待機中は V1 を数えません |
 | `stamp` | 第 3 節を参照 | `line_md`（伝票ファイルの末尾にそのまま追加）、`state`、`next_stop` | 各駅で一度だけ受け付けます |
@@ -85,7 +85,7 @@ sig = base64(Ed25519(canonical))
 
 ## 7. テスト
 
-`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、74 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理、古いデータベースの更新）。
+`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、79 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、本文への追記、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理、囲い込み後も skeleton が返ること、blocked／failed／audit_failed の再割り当て、古いデータベースの更新）。
 
 ## 8. 代理（管理側が動いていないとき）
 
@@ -97,7 +97,7 @@ sig = base64(Ed25519(canonical))
 | op | 入力 | 内容 |
 |---|---|---|
 | `alerts` | `{}` | 開いている処理すべきアラート、代理モードかどうか、今日あと何枚発行できるか |
-| `reassign` | `{no, to, reason}` | 副作用がなく、V8／V9／V10 アラートが 30 分以上開いている伝票のみ。`to` はその駅の種類を持てる別の有効なエージェントで、代理自身は不可。route は署名済みのヘッダーに含まれるため、台帳は止まった駅から続く新しい伝票を発行し、古い伝票を `replaced_by` 付きで無効にします |
+| `reassign` | `{no, to, reason}` | 副作用がなく、V8／V9／V10 アラートが 30 分以上開いている伝票のみ。`to` はその駅の種類を持てる別の有効なエージェントで、代理自身は不可。route は署名済みのヘッダーに含まれるため、台帳は止まった駅から続く新しい伝票を発行し、古い伝票を `replaced_by` 付きで無効にします。admin 側は `blocked`、`failed`、`audit_failed` の伝票も再割り当てできます（親のリンクと監査の返却回数を引き継ぎます）。代理は V8／V9／V10 にしか動かないためできません |
 | `resume` | `{no, reason}` | 待機を早めに終えます（枠が戻ったときなど） |
 | `issue_template` | `{template, reason}` | 管理側が `set_template` で登録したテンプレートから発行します（副作用なし、system 駅なし） |
 | `note` | `{key, reason}` | 開いているアラートにメモを残します。アラートは元の規則どおりに消えます |

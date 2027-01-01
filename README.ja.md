@@ -77,7 +77,7 @@ stateDiagram-v2
 node --no-warnings test/ledger.test.mjs
 ```
 
-`node:sqlite` で D1 を、ローカル鍵で Access を、メモリ上で GitHub を代用し、74 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理）。
+`node:sqlite` で D1 を、ローカル鍵で Access を、メモリ上で GitHub を代用し、79 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、本文への追記、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理、囲い込み後も skeleton が返ること、blocked／failed／audit_failed の再割り当て）。
 
 ## 構成
 

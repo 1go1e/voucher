@@ -23,7 +23,7 @@ export default {
     configure(env);
     ctx.waitUntil((async () => {
       await upgradeSchema(env);
-      await reconcile(env);
+      try { await reconcile(env); } catch (e) { console.log('reconcile', e && e.message); }
       try { await ledgerCron(env); } catch (e) { console.log('ledgerCron', e && e.message); }
     })());
   },

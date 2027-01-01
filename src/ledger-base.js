@@ -25,6 +25,9 @@ export const DEPUTY_AFTER_MS = 30 * MIN;         // an actionable alert open thi
 export const DEPUTY_DAILY = 5;                   // vouchers a deputy may create per 24 hours (reissues + templates)
 export const DEPUTY_RULES = ['V4', 'V7', 'V8', 'V9', 'V10'];
 export const REASSIGN_RULES = ['V8', 'V9', 'V10'];
+// States a reassignment may start from. A voucher stopped for the admin side (blocked, failed,
+// audit_failed) is not a dead end: the route is signed, so continuing it means a new voucher anyway.
+export const REASSIGNABLE_STATES = ['open', 'stale', 'blocked', 'failed', 'audit_failed'];
 export const TEMPLATE_RE = /^[a-z][a-z0-9-]{1,40}$/;
 
 // Columns added after the first release. D1 has no "ADD COLUMN IF NOT EXISTS", so try once per isolate

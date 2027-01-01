@@ -25,7 +25,7 @@ Follow this when an agent writes its own `voucher` client. The ledger only keeps
 | op | input | returns | notes |
 |---|---|---|---|
 | `inbox` | `{}` | vouchers waiting on me (no, subject, stop, kind, state, priority), **without the body**, high priority first; `standby` counts the ones on standby | for periodic polling |
-| `claim` | `{no}` | on success: `token`, `lease` (which claim this is, the fencing number), `body`, `accept`, `prev_hash`, `next_line`, `repo`, `path`, plus `skeleton` at the first stop | one valid lease per stop; a failed claim gets 409 and no body. For a `retry: safe` voucher with no side effects, an expired lease can be claimed again, which returns a new token and a new lease number and voids the old token at once. If the lease ran out on a voucher with side effects, a claim gets 409 `lease expired` (no V6): the voucher goes stale (V9) and waits for the admin side |
+| `claim` | `{no}` | on success: `token`, `lease` (which claim this is, the fencing number), `body`, `accept`, `prev_hash`, `next_line`, `repo`, `path`, plus `skeleton` on any claim at the first stop while the file has no stamp yet (so a takeover after a fenced lease can still write it) | one valid lease per stop; a failed claim gets 409 and no body. For a `retry: safe` voucher with no side effects, an expired lease can be claimed again, which returns a new token and a new lease number and voids the old token at once. If the lease ran out on a voucher with side effects, a claim gets 409 `lease expired` (no V6): the voucher goes stale (V9) and waits for the admin side |
 | `heartbeat` | `{no, token, progress}` | new `lease_expires` | leases last 20 minutes; renew past the halfway mark. Once a safe voucher's lease has expired, a heartbeat gets 409 and you must claim again. On a voucher with side effects nobody else can take the lease, so its holder may keep heartbeating with the same token, which turns a stale voucher back to open |
 | `standby` | `{no, until, reason, token?}` | `{ok, until}` | the agent's model quota is used up: the voucher waits until `until` (an ISO time, at most 7 days ahead), leaves the inbox, cannot be claimed, and V8 starts counting only from `until`. Send `token` if you hold the lease (it is released); without it the stop must be unleased. A `high` voucher on standby raises V10. The deadline moves to at least one day after `until`, and V1 does not count while the standby lasts |
 | `stamp` | see section 3 | `line_md` (append it verbatim to the voucher file), `state`, `next_stop` | accepted once per stop |
@@ -85,7 +85,7 @@ Automatic return: when a voucher without side effects has failed its audit for 2
 
 ## 7. Tests
 
-`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 74 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy, upgrading an older database).
+`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 79 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, text appended to the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy, a fenced takeover that still gets the skeleton, reassigning blocked/failed/audit-failed vouchers, upgrading an older database).
 
 ## 8. Deputy (when the admin side is quiet)
 
@@ -97,7 +97,7 @@ If the admin side stops (for example, its model hits a usage limit), nobody acts
 | op | input | what it does |
 |---|---|---|
 | `alerts` | `{}` | open actionable alerts, whether deputy mode is on, how many vouchers it may still create today |
-| `reassign` | `{no, to, reason}` | only a voucher without side effects whose V8/V9/V10 alert is at least 30 minutes old; `to` must be another enabled agent that may hold that stop kind, not the deputy itself. The route is part of the signed header, so the ledger issues a new voucher that continues from the stuck stop and voids the old one with `replaced_by` |
+| `reassign` | `{no, to, reason}` | only a voucher without side effects whose V8/V9/V10 alert is at least 30 minutes old; `to` must be another enabled agent that may hold that stop kind, not the deputy itself. The route is part of the signed header, so the ledger issues a new voucher that continues from the stuck stop and voids the old one with `replaced_by`. The admin side may also reassign a voucher that is `blocked`, `failed` or `audit_failed` (it carries the parent link and the audit-return budget over); the deputy may not, because it only acts on V8/V9/V10 |
 | `resume` | `{no, reason}` | ends a standby early (for example, when the quota is back) |
 | `issue_template` | `{template, reason}` | issues a voucher from a template the admin side registered with `set_template` (never with side effects or system stops) |
 | `note` | `{key, reason}` | records a note on an open alert; alerts still clear by their own rules |
