@@ -1,5 +1,6 @@
 // voucher — a Cloudflare Worker + D1 ledger for agents on your own hosts.
-// Voucher ledger: /v2/agent/* (agents, Ed25519), /v2/* and /mcp (admin, Cloudflare Access), audit V1–V10.
+// Voucher ledger: /v2/agent/* (agents, Ed25519), /v2/* and /mcp (admin, Cloudflare Access), audit V1–V10,
+//     and a deputy agent that may do a few fixed things while the admin side is quiet.
 // Order-runner audit: hosts POST signed events to /ingest (Ed25519; only public keys live here, no shared
 //     secret); cron applies rules R1–R5 and stores alerts, which are handed back to the host on its next ingest.
 // Read:  GET /summary behind Cloudflare Access (JWT verified again here).
@@ -334,6 +335,19 @@ const RESULTS = new Set(['done', 'rejected', 'blocked', 'failed']);
 const PRIORITIES = ['high', 'normal', 'low']; // inbox order
 const MAX_STANDBY_MS = 7 * DAY;
 
+// Deputy (v2.3): tables added after the first release; CREATE IF NOT EXISTS is safe on any ledger.
+const DEPUTY_TABLES = [
+  'CREATE TABLE IF NOT EXISTS ledger_conf (k TEXT PRIMARY KEY, v TEXT)',
+  'CREATE TABLE IF NOT EXISTS deputy_templates (id TEXT PRIMARY KEY, spec TEXT NOT NULL, created_ms INTEGER NOT NULL)',
+  `CREATE TABLE IF NOT EXISTS deputy_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL, agent TEXT NOT NULL,
+     op TEXT NOT NULL, no TEXT, detail TEXT, seen_ms INTEGER)`,
+];
+const DEPUTY_AFTER_MS = 30 * MIN;         // an actionable alert open this long with no admin call -> deputy mode
+const DEPUTY_DAILY = 5;                   // vouchers a deputy may create per 24 hours (reissues + templates)
+const DEPUTY_RULES = ['V4', 'V7', 'V8', 'V9', 'V10'];
+const REASSIGN_RULES = ['V8', 'V9', 'V10'];
+const TEMPLATE_RE = /^[a-z][a-z0-9-]{1,40}$/;
+
 // Columns added after the first release. D1 has no "ADD COLUMN IF NOT EXISTS", so try once per isolate
 // and ignore "duplicate column" (a fresh schema.sql already has them).
 const schemaChecked = new WeakSet();
@@ -343,6 +357,7 @@ async function upgradeSchema(env) {
     try { await env.DB.prepare(`ALTER TABLE vouchers ADD COLUMN ${col}`).run(); }
     catch (e) { if (!/duplicate column|no such table/i.test(String(e && e.message))) throw e; }
   }
+  for (const sql of DEPUTY_TABLES) await env.DB.prepare(sql).run();
   schemaChecked.add(env.DB);
 }
 const RULE_TYPES = new Set(['exists', 'min_bytes', 'contains', 'min_count', 'manual']);
@@ -565,7 +580,13 @@ async function agentInbox(env, agent, now) {
   }
   const rank = (x) => PRIORITIES.indexOf(x.priority);
   mine.sort((a, b) => rank(a) - rank(b)); // stable: same priority keeps issue order
-  return { agent: agent.id, now: nowIso(now), vouchers: mine, standby };
+  const out = { agent: agent.id, now: nowIso(now), vouchers: mine, standby };
+  const dep = await confGet(env, 'deputy_agent');
+  if (dep && dep === agent.id) {
+    const s = await deputyState(env, now);
+    out.deputy = { active: s.active, since: s.since, alerts: s.alerts.length };
+  }
+  return out;
 }
 
 async function agentClaim(env, agent, input, now) {
@@ -764,7 +785,8 @@ async function listVouchers(env, state) {
   const { results } = await q.all();
   const seq = await env.DB.prepare("SELECT n FROM ledger_seq WHERE k='voucher'").first();
   const cnt = await env.DB.prepare('SELECT COUNT(*) AS n FROM vouchers').first();
-  return { issued_total: seq ? seq.n : 0, stored: cnt.n, gap_free: !!seq && seq.n === cnt.n,
+  const dl = await env.DB.prepare('SELECT COUNT(*) AS n FROM deputy_log WHERE seen_ms IS NULL').first();
+  return { issued_total: seq ? seq.n : 0, stored: cnt.n, gap_free: !!seq && seq.n === cnt.n, deputy_unseen: dl ? dl.n : 0,
     vouchers: results.map((r) => ({ ...r, issued: localIso(r.issued_ms) })) };
 }
 
@@ -961,6 +983,172 @@ async function ledgerCron(env, now = Date.now()) {
   return { active: [...active], resolved: res.map((a) => a.key) };
 }
 
+// ---------------------------------------------------------------- deputy (admin unavailable)
+// When an actionable alert has been open for DEPUTY_AFTER_MS and nobody has called the admin side in that time,
+// the one agent named as deputy may do a short, fixed list of things. Everything it does is logged for review.
+async function confGet(env, k) {
+  const r = await env.DB.prepare('SELECT v FROM ledger_conf WHERE k=?').bind(k).first();
+  return r ? r.v : null;
+}
+async function confSet(env, k, v) {
+  if (v === null) return env.DB.prepare('DELETE FROM ledger_conf WHERE k=?').bind(k).run();
+  return env.DB.prepare('INSERT INTO ledger_conf (k, v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind(k, String(v)).run();
+}
+const touchAdmin = (env, now) => confSet(env, 'last_admin_ms', now);
+
+async function deputyState(env, now) {
+  const agent = await confGet(env, 'deputy_agent');
+  const hold = Number(await confGet(env, 'deputy_hold_until_ms')) || 0;
+  const lastAdmin = Number(await confGet(env, 'last_admin_ms')) || 0;
+  const { results } = await env.DB.prepare(
+    `SELECT key, rule, vm, order_id, message, first_ms FROM alerts
+     WHERE resolved_ms IS NULL AND rule IN (${DEPUTY_RULES.map(() => '?').join(',')}) ORDER BY first_ms`
+  ).bind(...DEPUTY_RULES).all();
+  const ripe = results.filter((a) => now - a.first_ms >= DEPUTY_AFTER_MS);
+  const quietAdmin = now - lastAdmin >= DEPUTY_AFTER_MS;
+  const active = !!agent && hold <= now && quietAdmin && ripe.length > 0;
+  return { agent, active, hold_until: hold > now ? nowIso(hold) : null, last_admin: lastAdmin ? nowIso(lastAdmin) : null,
+    since: active ? nowIso(Math.max(ripe[0].first_ms, lastAdmin) + DEPUTY_AFTER_MS) : null,
+    alerts: results.map((a) => ({ key: a.key, rule: a.rule, no: a.order_id, message: a.message, since: nowIso(a.first_ms) })) };
+}
+
+async function deputyLog(env, agent, op, no, detail, now) {
+  await env.DB.prepare('INSERT INTO deputy_log (at_ms, agent, op, no, detail) VALUES (?,?,?,?,?)')
+    .bind(now, agent, op, no, JSON.stringify(detail || {}).slice(0, 2048)).run();
+  await logEvent(env, agent.split('@')[1], `deputy-${op}`, no, now, detail);
+}
+
+async function deputyQuota(env, now) {
+  const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM vouchers WHERE issued_by LIKE 'deputy:%' AND issued_ms > ?").bind(now - DAY).first();
+  return DEPUTY_DAILY - r.n;
+}
+
+async function agentDeputy(env, agent, input, now) {
+  if (agent.role !== 'agent') return [403, { error: 'agents only' }];
+  const st = await deputyState(env, now);
+  if (st.agent !== agent.id) return [403, { error: 'not the deputy' }];
+  const op = String(input.op || '');
+  if (op === 'alerts') return [200, { active: st.active, since: st.since, alerts: st.alerts, left_today: await deputyQuota(env, now) }];
+  if (!st.active) return [409, { error: 'deputy mode is not active', hold_until: st.hold_until }];
+  const reason = String(input.reason || '').trim().slice(0, 300);
+  if (!reason) return [400, { error: 'reason required' }];
+  const by = `deputy:${agent.id}`;
+
+  if (op === 'note') {
+    const key = String(input.key || '');
+    if (!st.alerts.some((a) => a.key === key)) return [404, { error: 'no such open alert' }];
+    await deputyLog(env, agent.id, 'note', key.split(':')[2] || null, { key, reason }, now);
+    return [200, { ok: true }];
+  }
+
+  const no = String(input.no || '');
+  if (op === 'resume') {
+    if (!VOUCHER_RE.test(no)) return [400, { error: 'bad voucher no' }];
+    const r = await env.DB.prepare(
+      "UPDATE vouchers SET standby_until_ms=NULL, standby_reason=NULL, due_ms=? WHERE no=? AND state='open' AND standby_until_ms > ?"
+    ).bind(now, no, now).run();
+    if (r.meta.changes !== 1) return [409, { error: 'not on standby' }];
+    await deputyLog(env, agent.id, 'resume', no, { reason }, now);
+    return [200, { ok: true, no }];
+  }
+
+  if (op === 'reassign') {
+    if (!VOUCHER_RE.test(no)) return [400, { error: 'bad voucher no' }];
+    const stuck = st.alerts.find((a) => a.no === no && REASSIGN_RULES.includes(a.rule));
+    if (!stuck) return [409, { error: `no open ${REASSIGN_RULES.join('/')} alert for ${no}` }];
+    if (now - Date.parse(stuck.since) < DEPUTY_AFTER_MS) return [409, { error: `the ${stuck.rule} alert for ${no} is not 30 minutes old yet` }];
+    const v = await env.DB.prepare('SELECT * FROM vouchers WHERE no=?').bind(no).first();
+    if (!v || !['open', 'stale'].includes(v.state)) return [409, { error: 'voucher not open' }];
+    if (v.side_effects) return [403, { error: 'vouchers with side effects are not reassigned by the deputy' }];
+    const route = JSON.parse(v.route), cur = route[v.cur_stop - 1];
+    const to = String(input.to || '').toLowerCase();
+    if (to === agent.id) return [403, { error: 'the deputy may not reassign to itself' }];
+    if (to === cur.agent) return [400, { error: 'already assigned to that agent' }];
+    const target = await env.DB.prepare('SELECT id, role, kinds, enabled FROM agents WHERE id=?').bind(to).first();
+    if (!target || !target.enabled || target.role !== 'agent' || !target.kinds.split(',').includes(cur.kind)) {
+      return [400, { error: `${to} is not an enabled agent that may hold ${cur.kind} stops` }];
+    }
+    if (await deputyQuota(env, now) <= 0) return [429, { error: `deputy limit: ${DEPUTY_DAILY} vouchers per 24 hours` }];
+    // The route is part of the signed header, so a reassignment is a new voucher that continues from the stuck stop.
+    const rest = route.slice(v.cur_stop - 1).map((r, i) => ({ agent: i === 0 ? to : r.agent, kind: r.kind }));
+    const oldAccept = JSON.parse(v.accept), accept = {};
+    rest.forEach((_, i) => { if (oldAccept[v.cur_stop + i]) accept[i + 1] = oldAccept[v.cur_stop + i]; });
+    const note = `(Deputy reassignment: continues ${no} from stop ${v.cur_stop}; ${cur.agent} -> ${to}. Reason: ${reason})`;
+    let nv;
+    try {
+      nv = await issueVoucher(env, by, { subject: v.subject, body: `${note}\n\n${v.body}`, route: rest, accept, side_effects: false,
+        retry: v.retry, notify: !!v.notify, priority: v.priority, repo: v.repo }, now);
+    } catch (e) { return [400, { error: e.message }]; }
+    const r = await env.DB.prepare(
+      "UPDATE vouchers SET state='void', lease_token=NULL, lease_agent=NULL, closed_ms=?, audit=? WHERE no=? AND state IN ('open','stale') AND cur_stop=? AND claims=?"
+    ).bind(now, JSON.stringify({ void_by: by, reason, replaced_by: nv.no }), no, v.cur_stop, v.claims).run();
+    if (r.meta.changes !== 1) {
+      await voidVoucher(env, by, nv.no, `${no} changed while it was being reassigned`, now);
+      return [409, { error: 'voucher changed while reassigning; nothing reassigned' }];
+    }
+    await deputyLog(env, agent.id, 'reassign', no, { from: cur.agent, to, stop: v.cur_stop, replaced_by: nv.no, reason }, now);
+    return [200, { ok: true, replaced: no, new_no: nv.no, first_stop: nv.first_stop }];
+  }
+
+  if (op === 'issue_template') {
+    const id = String(input.template || '');
+    const t = await env.DB.prepare('SELECT spec FROM deputy_templates WHERE id=?').bind(id).first();
+    if (!t) return [404, { error: 'no such template' }];
+    if (await deputyQuota(env, now) <= 0) return [429, { error: `deputy limit: ${DEPUTY_DAILY} vouchers per 24 hours` }];
+    const spec = JSON.parse(t.spec);
+    try {
+      const nv = await issueVoucher(env, by, { ...spec, body: `${spec.body}\n\n(Issued by the deputy from template ${id}. Reason: ${reason})`, side_effects: false }, now);
+      await deputyLog(env, agent.id, 'issue_template', nv.no, { template: id, reason }, now);
+      return [200, nv];
+    } catch (e) { return [400, { error: e.message }]; }
+  }
+  return [400, { error: 'op must be alerts, note, resume, reassign or issue_template' }];
+}
+
+// admin side of the deputy
+async function setDeputy(env, input, now) {
+  if (input.agent !== undefined) {
+    const id = input.agent ? String(input.agent).toLowerCase() : null;
+    if (id) {
+      const a = await env.DB.prepare('SELECT role FROM agents WHERE id=?').bind(id).first();
+      if (!a || a.role !== 'agent') throw new Error('deputy must be a registered agent (not an executor)');
+    }
+    await confSet(env, 'deputy_agent', id);
+  }
+  if (input.hold_until !== undefined) {
+    const h = input.hold_until ? Date.parse(String(input.hold_until)) : NaN;
+    if (input.hold_until && !Number.isFinite(h)) throw new Error('hold_until must be an ISO time');
+    await confSet(env, 'deputy_hold_until_ms', Number.isFinite(h) ? h : null);
+  }
+  const s = await deputyState(env, now);
+  return { agent: s.agent, hold_until: s.hold_until };
+}
+
+async function deputyReview(env, markSeen, now) {
+  const { results } = await env.DB.prepare('SELECT id, at_ms, agent, op, no, detail FROM deputy_log WHERE seen_ms IS NULL ORDER BY id').all();
+  if (markSeen && results.length) await env.DB.prepare('UPDATE deputy_log SET seen_ms=? WHERE seen_ms IS NULL AND id<=?').bind(now, results[results.length - 1].id).run();
+  const s = await deputyState(env, now);
+  return { deputy: s.agent, hold_until: s.hold_until, unseen: results.map((r) => ({ at: localIso(r.at_ms), agent: r.agent, op: r.op, no: r.no, detail: JSON.parse(r.detail || '{}') })) };
+}
+
+async function setTemplate(env, input, now) {
+  const id = String(input.id || '');
+  if (!TEMPLATE_RE.test(id)) throw new Error('id: lowercase letters, digits and dashes');
+  if (input.remove) { const r = await env.DB.prepare('DELETE FROM deputy_templates WHERE id=?').bind(id).run(); return { removed: r.meta.changes === 1 }; }
+  const subject = String(input.subject || '').trim().slice(0, 120), body = String(input.body || '');
+  if (!subject || !body.trim() || body.length > MAX_VOUCHER_BODY) throw new Error('subject and body required');
+  const route = parseRoute(input.route);
+  if (route.some((r) => r.kind === 'system')) throw new Error('templates may not contain system stops');
+  const accept = parseAccept(input.accept, route.length);
+  const spec = { subject, body, route: route.map(({ agent, kind }) => ({ agent, kind })), accept,
+    retry: input.retry === 'safe' ? 'safe' : 'never', notify: !!input.notify,
+    priority: PRIORITIES.includes(input.priority) ? input.priority : 'normal' };
+  if (input.repo) spec.repo = String(input.repo);
+  await env.DB.prepare('INSERT INTO deputy_templates (id, spec, created_ms) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET spec=excluded.spec')
+    .bind(id, JSON.stringify(spec), now).run();
+  return { id, ...spec, side_effects: false };
+}
+
 // ---------------------------------------------------------------- HTTP routes
 async function ledgerRoute(req, env, url) {
   const now = Date.now();
@@ -985,6 +1173,7 @@ async function ledgerRoute(req, env, url) {
     else if (op === 'standby') r = agent.role === 'executor' ? [403, { error: 'executors may only verify' }] : await agentStandby(env, agent, input, now);
     else if (op === 'issue') r = await agentIssueChild(env, agent, input, now);
     else if (op === 'verify') r = await executorVerify(env, agent, input, now);
+    else if (op === 'deputy') r = await agentDeputy(env, agent, input, now);
     else r = [404, { error: 'not found' }];
     if (op !== 'inbox' && op !== 'verify' && r[0] === 403 && agent.role === 'executor') r = [403, { error: 'executors may only verify' }];
     return json(r[1], r[0]);
@@ -992,6 +1181,7 @@ async function ledgerRoute(req, env, url) {
   // Claude side: Cloudflare Access (same app as /summary)
   const email = await verifyAccess(req, env);
   if (!email) return json({ error: 'forbidden' }, 403);
+  await touchAdmin(env, now);
   if (p === '/mcp') return mcpHandle(req, env, email, now);
   let input = {};
   if (req.method === 'POST') { try { input = await req.json(); } catch { return json({ error: 'bad json' }, 400); } }
@@ -1030,6 +1220,16 @@ const MCP_TOOLS = [
   { name: 'set_agent_enabled', description: 'Disable or enable an agent (a disabled agent\'s signatures are always refused).',
     inputSchema: { type: 'object', required: ['id', 'enabled'], properties: { id: { type: 'string' }, enabled: { type: 'boolean' } } } },
   { name: 'list_agents', description: 'List registered agents and when each was last seen.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'set_deputy', description: 'Name the one agent that may act as deputy when the admin side is quiet (agent: null removes it), and/or hold deputy mode off until an ISO time (hold_until: null clears the hold). Deputy mode starts when an actionable alert (V4, V7, V8, V9, V10) has been open 30 minutes and no admin call was made in that time; any admin call ends it.',
+    inputSchema: { type: 'object', properties: { agent: { type: ['string', 'null'] }, hold_until: { type: ['string', 'null'] } } } },
+  { name: 'deputy_review', description: 'What the deputy did that has not been reviewed yet (reassignments, resumed standbys, template vouchers, notes). mark_seen: true marks them reviewed.',
+    inputSchema: { type: 'object', properties: { mark_seen: { type: 'boolean' } } } },
+  { name: 'set_template', description: 'Add or replace a voucher template the deputy may issue (always without side effects, no system stops); remove: true deletes it. id is lowercase with dashes.',
+    inputSchema: { type: 'object', required: ['id'], properties: { id: { type: 'string' }, subject: { type: 'string' }, body: { type: 'string' },
+      route: { type: 'array', items: { type: 'object', required: ['agent'], properties: { agent: { type: 'string' }, kind: { type: 'string' } } } },
+      accept: { type: 'object' }, retry: { type: 'string', enum: ['never', 'safe'] }, notify: { type: 'boolean' },
+      priority: { type: 'string', enum: ['high', 'normal', 'low'] }, repo: { type: 'string' }, remove: { type: 'boolean' } } } },
+  { name: 'list_templates', description: 'List the voucher templates the deputy may issue.', inputSchema: { type: 'object', properties: {} } },
 ];
 
 async function mcpCall(env, email, name, args, now) {
@@ -1042,6 +1242,13 @@ async function mcpCall(env, email, name, args, now) {
   if (name === 'list_agents') {
     const { results } = await env.DB.prepare('SELECT id, vm, role, kinds, enabled, last_seen_ms FROM agents ORDER BY id').all();
     return { agents: results.map((a) => ({ ...a, last_seen: a.last_seen_ms ? localIso(a.last_seen_ms) : null })) };
+  }
+  if (name === 'set_deputy') return setDeputy(env, args, now);
+  if (name === 'deputy_review') return deputyReview(env, !!args.mark_seen, now);
+  if (name === 'set_template') return setTemplate(env, args, now);
+  if (name === 'list_templates') {
+    const { results } = await env.DB.prepare('SELECT id, spec FROM deputy_templates ORDER BY id').all();
+    return { templates: results.map((t) => ({ id: t.id, ...JSON.parse(t.spec) })) };
   }
   throw new Error(`unknown tool ${name}`);
 }
@@ -1056,7 +1263,7 @@ async function mcpHandle(req, env, email, now) {
     const fail = (code, message) => ({ jsonrpc: '2.0', id: m.id, error: { code, message } });
     if (m.method === 'initialize') {
       return reply({ protocolVersion: m.params?.protocolVersion || '2025-06-18', capabilities: { tools: {} },
-        serverInfo: { name: LEDGER_NAME, version: '2.2.0' },
+        serverInfo: { name: LEDGER_NAME, version: '2.3.0' },
         instructions: 'Voucher ledger: issue, inspect and void vouchers, register agent public keys. It only keeps records and never runs any work.' });
     }
     if (m.method === 'ping') return reply({});
@@ -1089,6 +1296,7 @@ export default {
     if (url.pathname === '/ingest' && req.method === 'POST') return ingest(req, env);
     if (url.pathname === '/summary' && req.method === 'GET') {
       if (!(await verifyAccess(req, env))) return json({ error: 'forbidden' }, 403);
+      await touchAdmin(env, Date.now());
       return summary(env);
     }
     if (url.pathname.startsWith('/v2/') || url.pathname === '/mcp') return ledgerRoute(req, env, url);

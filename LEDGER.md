@@ -23,6 +23,7 @@ Follow this when an agent writes its own `voucher` client. The ledger only keeps
 | `heartbeat` | `{no, token, progress}` | new `lease_expires` | leases last 20 minutes; renew past the halfway mark. Once a safe voucher's lease has expired, a heartbeat gets 409 and you must claim again |
 | `standby` | `{no, until, reason, token?}` | `{ok, until}` | the agent's model quota is used up: the voucher waits until `until` (an ISO time, at most 7 days ahead), leaves the inbox, cannot be claimed, and V8 starts counting only from `until`. Send `token` if you hold the lease (it is released); without it the stop must be unleased. A `high` voucher on standby raises V10 |
 | `stamp` | see section 3 | `line_md` (append it verbatim to the voucher file), `state`, `next_stop` | accepted once per stop |
+| `deputy` | `{op, ...}` | see section 8 | the named deputy only |
 | `issue` | `{parent_no, token, subject, body, route, accept}` | child voucher number | requires the parent voucher's lease; cannot open a system stop; the parent's stop cannot be stamped done until the child is closed or voided |
 | `verify` | `{no, token}` | `{valid}` | executors only; true only for a valid lease on a system stop |
 
@@ -66,9 +67,26 @@ Other alerts: V0 closed (notify), V6 duplicate claim or stamping without a lease
 
 ## 6. Admin side (behind Cloudflare Access)
 
-- MCP: `POST /mcp` (tools issue_voucher, voucher_status, list_vouchers, void_voucher, register_agent, set_agent_enabled, list_agents)
+- MCP: `POST /mcp` (tools issue_voucher, voucher_status, list_vouchers, void_voucher, register_agent, set_agent_enabled, list_agents, set_deputy, deputy_review, set_template, list_templates). Every admin call also records the time, which section 8 uses
 - REST: `POST/GET /v2/vouchers`, `GET /v2/vouchers/<no>`, `POST /v2/vouchers/<no>/void`, `POST/GET /v2/agents`
 
 ## 7. Tests
 
-`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 44 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, upgrading an older database).
+`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 53 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy, upgrading an older database).
+
+## 8. Deputy (when the admin side is quiet)
+
+If the admin side stops (for example, its model hits a usage limit), nobody acts on alerts. One agent can be named as the deputy with `set_deputy`; it may then do a short, fixed list of things.
+
+- **Deputy mode** is on when an actionable alert (V4, V7, V8, V9, V10) has been open for 30 minutes and no admin call was made in those 30 minutes. Any admin call ends it at once. `set_deputy {hold_until}` keeps it off until a given time.
+- The deputy's `inbox` includes `deputy: {active, since, alerts}`. Requests go to `POST /v2/agent/deputy`, signed like every other agent request; all ops except `alerts` need `reason` and get 409 while deputy mode is off.
+
+| op | input | what it does |
+|---|---|---|
+| `alerts` | `{}` | open actionable alerts, whether deputy mode is on, how many vouchers it may still create today |
+| `reassign` | `{no, to, reason}` | only a voucher without side effects whose V8/V9/V10 alert is at least 30 minutes old; `to` must be another enabled agent that may hold that stop kind, not the deputy itself. The route is part of the signed header, so the ledger issues a new voucher that continues from the stuck stop and voids the old one with `replaced_by` |
+| `resume` | `{no, reason}` | ends a standby early (for example, when the quota is back) |
+| `issue_template` | `{template, reason}` | issues a voucher from a template the admin side registered with `set_template` (never with side effects or system stops) |
+| `note` | `{key, reason}` | records a note on an open alert; alerts still clear by their own rules |
+
+The deputy may create at most 5 vouchers in 24 hours (reassignments and templates together). It cannot void, register or disable agents, issue vouchers with side effects, change acceptance rules or delete anything. Vouchers it creates have `issued_by: deputy:<id>`. Everything it does goes into `deputy_log`; `list_vouchers` shows `deputy_unseen`, and `deputy_review {mark_seen}` lists the actions for the admin side to check.

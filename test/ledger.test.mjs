@@ -311,6 +311,74 @@ async function oneStop(subject, accept) {
   ok('after the reset time: back in the inbox, claimable, V10 resolved');
   for (const [n, c] of [[L.no, CL], [H.no, (await agent('writer@host1', 'claim', { no: H.no }))[1]]]) assert.equal((await stamp('writer@host1', c, {}))[0], 200);
 }
+// deputy: one agent may act while the admin side is quiet
+{ await newAgent('deputy@host2', 'agent', 'agent,review,note');
+  assert.ok((await tool('set_deputy', { agent: 'executor@host1' })).error); ok('an executor cannot be the deputy');
+  assert.equal((await tool('set_deputy', { agent: 'deputy@host2' })).agent, 'deputy@host2');
+  assert.ok((await tool('set_template', { id: 'bad-tpl', subject: 's', body: 'b', route: [{ agent: 'writer@host1', kind: 'system' }] })).error);
+  const T = await tool('set_template', { id: 'daily-check', subject: 'Routine check', body: 'Read-only routine check.', route: [{ agent: 'reviewer@host2', kind: 'agent' }], accept: { 1: [{ type: 'exists' }] } });
+  assert.equal(T.side_effects, false); ok('templates: no system stops, always without side effects');
+  const D = await tool('issue_voucher', { subject: 'deputy-safe', body: 'stuck one', route: [{ agent: 'writer@host1' }, { agent: 'reviewer@host2', kind: 'review' }],
+    accept: { 2: [{ type: 'contains', text: 'ok' }] }, side_effects: false, retry: 'safe' });
+  const E = await tool('issue_voucher', { subject: 'deputy-effects', body: 'has side effects', route: [{ agent: 'writer@host1' }] });
+  const dep = (op, input = {}) => agent('deputy@host2', 'deputy', { op, ...input });
+  advance(46 * 60 * 1000); await cron();
+  assert.ok(openAlert('V8', D.no) && openAlert('V8', E.no));
+  let [, ib] = await agent('deputy@host2', 'inbox'); assert.equal(ib.deputy.active, true); // older alerts are ripe and the admin side was quiet
+  let [st, r] = await dep('reassign', { no: D.no, to: 'reviewer@host2', reason: 'writer quiet' }); assert.equal(st, 409); // but this alert is fresh
+  await tool('list_vouchers', {});
+  [, ib] = await agent('deputy@host2', 'inbox'); assert.equal(ib.deputy.active, false);
+  [, ib] = await agent('writer@host1', 'inbox'); assert.equal(ib.deputy, undefined);
+  assert.equal((await agent('writer@host1', 'deputy', { op: 'alerts' }))[0], 403);
+  ok('deputy mode needs a 30-minute-old alert and a quiet admin side; only the deputy sees it');
+  advance(31 * 60 * 1000); await cron();
+  [, ib] = await agent('deputy@host2', 'inbox'); assert.equal(ib.deputy.active, true);
+  [st, r] = await dep('alerts'); assert.equal(st, 200); assert.ok(r.alerts.some((a) => a.no === D.no)); assert.equal(r.left_today, 5);
+  assert.equal((await dep('reassign', { no: D.no, to: 'reviewer@host2' }))[0], 400); // reason required
+  assert.equal((await dep('reassign', { no: D.no, to: 'deputy@host2', reason: 'x' }))[0], 403);
+  assert.equal((await dep('reassign', { no: D.no, to: 'executor@host1', reason: 'x' }))[0], 400);
+  assert.equal((await dep('reassign', { no: E.no, to: 'reviewer@host2', reason: 'x' }))[0], 403);
+  assert.equal((await dep('reassign', { no: V.no, to: 'reviewer@host2', reason: 'x' }))[0], 409);
+  ok('deputy refuses: no reason, itself, executors, side effects, vouchers without a stuck-alert');
+  [st, r] = await dep('reassign', { no: D.no, to: 'reviewer@host2', reason: 'writer has not claimed for 77 minutes' }); assert.equal(st, 200);
+  const N = r.new_no;
+  { const old = await tool('voucher_status', { no: D.no }); assert.equal(old.state, 'void'); assert.equal(old.audit.replaced_by, N);
+    const nv = await tool('voucher_status', { no: N }); assert.equal(nv.issued_by, 'deputy:deputy@host2'); assert.equal(nv.route.length, 2);
+    assert.equal(nv.route[0].agent, 'reviewer@host2'); assert.equal(nv.route[1].kind, 'review');
+    const row = env.DB.raw.prepare('SELECT accept, side_effects, body FROM vouchers WHERE no=?').get(N);
+    assert.deepEqual(JSON.parse(row.accept), { 2: [{ type: 'contains', text: 'ok' }] }); assert.equal(row.side_effects, 0); assert.ok(row.body.includes(D.no)); }
+  ok('reassignment = a new voucher that continues from the stuck stop; the old one is void and points to it');
+  // the admin call above (voucher_status) ends deputy mode at once
+  assert.equal((await dep('resume', { no: N, reason: 'x' }))[0], 409);
+  { const l = await tool('list_vouchers', {}); assert.equal(l.deputy_unseen, 1);
+    const rv = await tool('deputy_review', { mark_seen: true }); assert.equal(rv.unseen.length, 1); assert.equal(rv.unseen[0].op, 'reassign');
+    assert.equal((await tool('deputy_review', {})).unseen.length, 0); }
+  ok('any admin call ends deputy mode; deputy_review lists what it did, then marks it seen');
+  // hold: admin side quiet, alerts open, but held off
+  await tool('set_deputy', { hold_until: new Date(clock + 3 * 3600 * 1000).toISOString() });
+  advance(31 * 60 * 1000); await cron();
+  [, ib] = await agent('deputy@host2', 'inbox'); assert.equal(ib.deputy.active, false);
+  await tool('set_deputy', { hold_until: null }); advance(31 * 60 * 1000); await cron();
+  [, ib] = await agent('deputy@host2', 'inbox'); assert.equal(ib.deputy.active, true); ok('hold_until keeps deputy mode off');
+  // standby resume
+  const [, CN] = await agent('reviewer@host2', 'claim', { no: N });
+  assert.equal((await agent('reviewer@host2', 'standby', { no: N, token: CN.token, until: new Date(clock + 5 * 3600 * 1000).toISOString() }))[0], 200);
+  [st] = await dep('resume', { no: N, reason: 'quota is back' }); assert.equal(st, 200);
+  [, ib] = await agent('reviewer@host2', 'inbox'); assert.ok(ib.vouchers.some((x) => x.no === N)); ok('deputy can end a standby early');
+  // templates and the daily limit (1 reassignment already counts)
+  assert.equal((await dep('issue_template', { template: 'nope', reason: 'x' }))[0], 404);
+  for (let i = 0; i < 4; i++) { [st, r] = await dep('issue_template', { template: 'daily-check', reason: `routine ${i}` }); assert.equal(st, 200); }
+  assert.equal((await tool('voucher_status', { no: r.no })).issued_by, 'deputy:deputy@host2');
+  advance(31 * 60 * 1000); await cron();
+  [st] = await dep('issue_template', { template: 'daily-check', reason: 'one more' }); assert.equal(st, 429);
+  [st] = await dep('note', { key: `V8:host1:${E.no}`, reason: 'left for the admin: has side effects' }); assert.equal(st, 200);
+  ok('deputy issues only from templates, at most 5 vouchers per 24 hours; notes on alerts');
+  // clean up: void what is left open here so later checks are unaffected
+  for (const no of [E.no, N]) await tool('void_voucher', { no, reason: 'test cleanup' });
+  const { results: tv } = await env.DB.prepare("SELECT no FROM vouchers WHERE issued_by LIKE 'deputy:%' AND state='open'").all();
+  for (const x of tv) await tool('void_voucher', { no: x.no, reason: 'test cleanup' });
+  await tool('set_deputy', { agent: null });
+}
 // a ledger created before priority/standby existed is upgraded on the first request
 { const old = makeD1(); old.raw.exec('DROP TABLE vouchers');
   old.raw.exec(readFileSync(new URL('schema.sql', here), 'utf8').match(/CREATE TABLE IF NOT EXISTS vouchers \([\s\S]*?\n\);/)[0]
@@ -319,6 +387,7 @@ async function oneStop(subject, accept) {
   await worker.fetch(new Request(BASE + '/health'), { ...env, DB: old });
   const cols = old.raw.prepare('PRAGMA table_info(vouchers)').all().map((c) => c.name);
   assert.ok(['priority', 'standby_until_ms', 'standby_reason'].every((c) => cols.includes(c)));
+  assert.ok(old.raw.prepare("SELECT name FROM sqlite_master WHERE name='deputy_log'").get());
   await worker.fetch(new Request(BASE + '/health'), { ...env, DB: makeD1() }); ok('old ledger gets the new columns; a fresh one is left alone'); }
 
 // disabled agent, old endpoints untouched

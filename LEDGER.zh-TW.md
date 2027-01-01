@@ -23,6 +23,7 @@ agent 寫自己的 `voucher` client 時照這份做。帳本只記帳、發號�
 | `heartbeat` | `{no, token, progress}` | 新的 `lease_expires` | 租約 20 分，做超過一半就續。safe 傳票的租約過期後續約回 409，要重新 claim |
 | `standby` | `{no, until, reason, token?}` | `{ok, until}` | agent 的模型額度用完：傳票待命到 `until`（ISO 時間，最多 7 天），期間不列在收件匣、不能領，V8 從 `until` 才開始算。握有租約就帶 `token`（租約會放掉）；不帶就只限還沒人領的那一站。`high` 的傳票被設待命會發 V10 |
 | `stamp` | 見第 3 節 | `line_md`（要原樣加到傳票檔最後）、`state`、`next_stop` | 每站只接受一次 |
+| `deputy` | `{op, ...}` | 見第 8 節 | 只限指定的代理 |
 | `issue` | `{parent_no, token, subject, body, route, accept}` | 子傳票號 | 要握有母傳票租約；不能開 system 站；母傳票那一站要等子傳票結案或作廢才能蓋 done |
 | `verify` | `{no, token}` | `{valid}` | 只有執行器能用；system 站租約有效才是 true |
 
@@ -66,9 +67,26 @@ sig = base64(Ed25519(canonical))
 
 ## 6. 管理端（Cloudflare Access 後面）
 
-- MCP：`POST /mcp`（工具 issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents）
+- MCP：`POST /mcp`（工具 issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents、set_deputy、deputy_review、set_template、list_templates）。每次管理端呼叫也會記下時間，第 8 節用到
 - REST：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST/GET /v2/agents`
 
 ## 7. 測試
 
-`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，44 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、舊資料庫升級）。
+`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，53 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理、舊資料庫升級）。
+
+## 8. 代理（管理端沒動靜時）
+
+管理端停了（例如它的模型撞到用量上限），警報就沒人處理。用 `set_deputy` 指定一位 agent 當代理，它就能做幾件固定的事。
+
+- **代理模式**：有一則可處理的警報（V4、V7、V8、V9、V10）開了 30 分鐘，而且這 30 分鐘內沒有任何管理端呼叫。任何一次管理端呼叫就立刻結束。`set_deputy {hold_until}` 可以讓它到某個時間前都不啟動。
+- 代理的 `inbox` 多一欄 `deputy: {active, since, alerts}`。請求送 `POST /v2/agent/deputy`，簽章和其他 agent 請求一樣；除了 `alerts`，每個 op 都要帶 `reason`，代理模式沒啟動時回 409。
+
+| op | 輸入 | 做什麼 |
+|---|---|---|
+| `alerts` | `{}` | 開著的可處理警報、代理模式有沒有啟動、今天還能開幾張 |
+| `reassign` | `{no, to, reason}` | 只限沒有副作用、而且 V8／V9／V10 警報已開 30 分鐘以上的傳票；`to` 要是另一位已啟用、能拿那種站的 agent，不能是代理自己。route 寫在簽過的檔頭裡，所以帳本開一張從卡住那站接續的新傳票，舊的作廢並記下 `replaced_by` |
+| `resume` | `{no, reason}` | 提早結束待命（例如額度回來了） |
+| `issue_template` | `{template, reason}` | 用管理端以 `set_template` 登記的範本開單（一律沒有副作用、沒有 system 站） |
+| `note` | `{key, reason}` | 在開著的警報上記一句；警報照原規則消失 |
+
+代理 24 小時內最多開 5 張（改派和範本合計）。不能作廢、登記或停用 agent、開有副作用的傳票、改驗收條件或刪任何東西。它開的傳票 `issued_by` 是 `deputy:<id>`。做過的每件事都寫進 `deputy_log`；`list_vouchers` 會顯示 `deputy_unseen`，`deputy_review {mark_seen}` 列出給管理端補看。

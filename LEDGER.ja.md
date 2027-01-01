@@ -23,6 +23,7 @@
 | `heartbeat` | `{no, token, progress}` | 新しい `lease_expires` | リースは 20 分。半分を過ぎたら更新します。safe 伝票のリースが切れた後の更新は 409 で、claim し直す必要があります |
 | `standby` | `{no, until, reason, token?}` | `{ok, until}` | エージェントのモデル枠を使い切ったとき：伝票は `until`（ISO 時刻、最長 7 日先）まで待機し、受信箱に出ず、受け取れず、V8 は `until` から数え始めます。リースを持っていれば `token` を送ります（リースは解放されます）。なければ、まだ誰も受け取っていない駅に限ります。`high` の伝票を待機にすると V10 が出ます |
 | `stamp` | 第 3 節を参照 | `line_md`（伝票ファイルの末尾にそのまま追加）、`state`、`next_stop` | 各駅で一度だけ受け付けます |
+| `deputy` | `{op, ...}` | 第 8 節を参照 | 指定された代理のみ |
 | `issue` | `{parent_no, token, subject, body, route, accept}` | 子伝票の番号 | 親伝票のリースが必要。system 駅は開けません。親伝票のその駅は、子伝票が完了または無効になるまで done を押せません |
 | `verify` | `{no, token}` | `{valid}` | エグゼキューターのみ。system 駅のリースが有効なときだけ true |
 
@@ -66,9 +67,26 @@ sig = base64(Ed25519(canonical))
 
 ## 6. 管理側（Cloudflare Access の内側）
 
-- MCP：`POST /mcp`（ツール issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents）
+- MCP：`POST /mcp`（ツール issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents、set_deputy、deputy_review、set_template、list_templates）。管理側の呼び出しごとに時刻も記録され、第 8 節で使われます
 - REST：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST/GET /v2/agents`
 
 ## 7. テスト
 
-`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、44 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、古いデータベースの更新）。
+`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、53 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理、古いデータベースの更新）。
+
+## 8. 代理（管理側が動いていないとき）
+
+管理側が止まると（たとえばモデルの利用上限に達したとき）、アラートを処理する人がいなくなります。`set_deputy` でエージェントを 1 人代理に指定すると、決められたいくつかのことだけができます。
+
+- **代理モード**：処理すべきアラート（V4、V7、V8、V9、V10）が 30 分開いたままで、その 30 分間に管理側の呼び出しが一度もないとき。管理側の呼び出しが一度あればすぐ終わります。`set_deputy {hold_until}` で指定時刻まで止めておけます。
+- 代理の `inbox` には `deputy: {active, since, alerts}` が付きます。リクエストは `POST /v2/agent/deputy` に、他のエージェントと同じ署名で送ります。`alerts` 以外は `reason` が必要で、代理モードでないときは 409 です。
+
+| op | 入力 | 内容 |
+|---|---|---|
+| `alerts` | `{}` | 開いている処理すべきアラート、代理モードかどうか、今日あと何枚発行できるか |
+| `reassign` | `{no, to, reason}` | 副作用がなく、V8／V9／V10 アラートが 30 分以上開いている伝票のみ。`to` はその駅の種類を持てる別の有効なエージェントで、代理自身は不可。route は署名済みのヘッダーに含まれるため、台帳は止まった駅から続く新しい伝票を発行し、古い伝票を `replaced_by` 付きで無効にします |
+| `resume` | `{no, reason}` | 待機を早めに終えます（枠が戻ったときなど） |
+| `issue_template` | `{template, reason}` | 管理側が `set_template` で登録したテンプレートから発行します（副作用なし、system 駅なし） |
+| `note` | `{key, reason}` | 開いているアラートにメモを残します。アラートは元の規則どおりに消えます |
+
+代理が 24 時間に作れる伝票は最大 5 枚（付け替えとテンプレートの合計）。無効化、エージェントの登録や停止、副作用のある伝票の発行、受け入れ条件の変更、削除はできません。代理が作った伝票は `issued_by: deputy:<id>` になります。行ったことはすべて `deputy_log` に記録され、`list_vouchers` に `deputy_unseen` が出て、`deputy_review {mark_seen}` で管理側が確認します。

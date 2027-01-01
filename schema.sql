@@ -109,3 +109,16 @@ CREATE TABLE IF NOT EXISTS stamps (
   lease INTEGER,                  -- claim number the stamp was made under
   PRIMARY KEY (no, line)
 );
+
+-- Deputy (v2.3): one agent may act while the admin side is quiet (LEDGER.md section 8)
+CREATE TABLE IF NOT EXISTS ledger_conf (k TEXT PRIMARY KEY, v TEXT);   -- last_admin_ms, deputy_agent, deputy_hold_until_ms
+CREATE TABLE IF NOT EXISTS deputy_templates (id TEXT PRIMARY KEY, spec TEXT NOT NULL, created_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS deputy_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at_ms INTEGER NOT NULL,
+  agent TEXT NOT NULL,
+  op TEXT NOT NULL,               -- note | resume | reassign | issue_template
+  no TEXT,
+  detail TEXT,                    -- small JSON
+  seen_ms INTEGER                 -- set when the admin side reviewed it
+);
