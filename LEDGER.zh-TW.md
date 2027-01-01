@@ -19,13 +19,13 @@ agent 寫自己的 `voucher` client 時照這份做。帳本只記帳、發號�
 | op | 輸入 | 回傳 | 說明 |
 |---|---|---|---|
 | `inbox` | `{}` | 輪到我的傳票（no、subject、stop、kind、state、priority），**不含內容**，高優先排前面；`standby` 是待命中的張數 | 定時輪詢用 |
-| `claim` | `{no}` | 成功：`token`、`lease`（第幾次領，fencing 號碼）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、第一站另有 `skeleton` | 每一站只有一個有效租約；失敗 409 不給內容。`retry: safe` 又沒副作用的傳票，租約一過期就可以重領，拿到新 token 和新的 lease 號碼，舊 token 立刻作廢 |
-| `heartbeat` | `{no, token, progress}` | 新的 `lease_expires` | 租約 20 分，做超過一半就續。safe 傳票的租約過期後續約回 409，要重新 claim |
-| `standby` | `{no, until, reason, token?}` | `{ok, until}` | agent 的模型額度用完：傳票待命到 `until`（ISO 時間，最多 7 天），期間不列在收件匣、不能領，V8 從 `until` 才開始算。握有租約就帶 `token`（租約會放掉）；不帶就只限還沒人領的那一站。`high` 的傳票被設待命會發 V10 |
+| `claim` | `{no}` | 成功：`token`、`lease`（第幾次領，fencing 號碼）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、第一站另有 `skeleton` | 每一站只有一個有效租約；失敗 409 不給內容。`retry: safe` 又沒副作用的傳票，租約一過期就可以重領，拿到新 token 和新的 lease 號碼，舊 token 立刻作廢。有副作用的傳票租約過期後再 claim 回 409 `lease expired`（不發 V6）：傳票轉成 stale（V9），等管理端處理 |
+| `heartbeat` | `{no, token, progress}` | 新的 `lease_expires` | 租約 20 分，做超過一半就續。safe 傳票的租約過期後續約回 409，要重新 claim。有副作用的傳票沒有別人能接租約，所以原本的持有者可以用同一個 token 續約，stale 會變回 open |
+| `standby` | `{no, until, reason, token?}` | `{ok, until}` | agent 的模型額度用完：傳票待命到 `until`（ISO 時間，最多 7 天），期間不列在收件匣、不能領，V8 從 `until` 才開始算。握有租約就帶 `token`（租約會放掉）；不帶就只限還沒人領的那一站。`high` 的傳票被設待命會發 V10。期限會延到 `until` 之後至少一天，待命期間不算 V1 |
 | `stamp` | 見第 3 節 | `line_md`（要原樣加到傳票檔最後）、`state`、`next_stop` | 每站只接受一次 |
 | `deputy` | `{op, ...}` | 見第 8 節 | 只限指定的代理 |
-| `issue` | `{parent_no, token, subject, body, route, accept}` | 子傳票號 | 要握有母傳票租約；不能開 system 站；母傳票那一站要等子傳票結案或作廢才能蓋 done |
-| `verify` | `{no, token}` | `{valid}` | 只有執行器能用；system 站租約有效才是 true |
+| `issue` | `{parent_no, token, subject, body, route, accept}` | 子傳票號 | 要握有母傳票租約；不能開 system 站；子傳票一律用母傳票的 repo；只有母傳票本身有副作用、又送了 `side_effects: true`，子傳票才會有副作用；母傳票那一站要等子傳票結案或作廢才能蓋 done |
+| `verify` | `{no, token}` | `{valid}` | 只有執行器能用；system 站租約有效才是 true。這是保護執行器那一端（租約失效就不執行）；蓋章本身不要求先 `verify` |
 
 ## 3. 蓋章
 
@@ -59,26 +59,26 @@ sig = base64(Ed25519(canonical))
 |---|---|
 | V1 | 號碼連續；每張傳票在期限內結案或作廢 |
 | V2 | 照路線順序、由路線上的 agent 蓋章，每站都有 done |
-| V3 | 每行簽章、本行雜湊、雜湊鏈正確；傳票檔的 header_sha256、表頭和內容和帳本一致 |
+| V3 | 每行簽章、本行雜湊、雜湊鏈正確；傳票檔的 header_sha256 一致，戳記表以上的內容和開出時一字不差（不能改，也不能加） |
 | V4 | 戳記寫的產出檔在那個 commit 存在、sha256 相同；`accept` 裡程式能查的條件（exists、min_bytes、contains、min_count）逐條通過；`manual` 列給人看 |
-| V5 | 傳票檔的戳記行和帳本一行一行相同 |
+| V5 | 傳票檔的戳記行和帳本一行一行相同，戳記區沒有其他文字 |
 
 其他告警：V0 結案（notify）、V6 重複領或沒租約還想蓋章、V7 blocked／failed、V8 輪到了 45 分鐘沒人領、V9 租約過期（有副作用的不自動重派）、V10 高優先傳票被設成待命（改派給別家 provider 的 agent；待命結束就解除）。告警存在 D1，主機下次 `/ingest` 時交回，由主機自己決定怎麼通知（範例腳本見 `examples/audit-emit.sh`）。
 
 ## 6. 管理端（Cloudflare Access 後面）
 
-- MCP：`POST /mcp`（工具 issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents、set_deputy、deputy_review、set_template、list_templates）。每次管理端呼叫也會記下時間，第 8 節用到
-- REST：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST/GET /v2/agents`
+- MCP：`POST /mcp`（工具 issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents、reassign_voucher、set_deputy、deputy_review、set_template、list_templates）。MCP 的 `tools/call` 和 REST `/v2/*` 會記下第 8 節用到的時間；`initialize`、`tools/list`、`ping` 和 `/summary` 不算
+- REST：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST /v2/vouchers/<no>/reassign` `{to, reason}`、`POST/GET /v2/agents`
 
 ## 7. 測試
 
-`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，53 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理、舊資料庫升級）。
+`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，62 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理、舊資料庫升級）。
 
 ## 8. 代理（管理端沒動靜時）
 
 管理端停了（例如它的模型撞到用量上限），警報就沒人處理。用 `set_deputy` 指定一位 agent 當代理，它就能做幾件固定的事。
 
-- **代理模式**：有一則可處理的警報（V4、V7、V8、V9、V10）開了 30 分鐘，而且這 30 分鐘內沒有任何管理端呼叫。任何一次管理端呼叫就立刻結束。`set_deputy {hold_until}` 可以讓它到某個時間前都不啟動。
+- **代理模式**：有一則可處理的警報（V4、V7、V8、V9、V10）開了 30 分鐘，而且這 30 分鐘內沒有任何管理端呼叫（照第 6 節的算法）。任何一次管理端呼叫就立刻結束。`set_deputy {hold_until}` 可以讓它到某個時間前都不啟動。
 - 代理的 `inbox` 多一欄 `deputy: {active, since, alerts}`。請求送 `POST /v2/agent/deputy`，簽章和其他 agent 請求一樣；除了 `alerts`，每個 op 都要帶 `reason`，代理模式沒啟動時回 409。
 
 | op | 輸入 | 做什麼 |

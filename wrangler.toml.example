@@ -22,6 +22,6 @@ database_id = "<your D1 database id>"
 #   ACCESS_TEAM        https://<team>.cloudflareaccess.com
 #   ACCESS_AUD         audience tag of the Access application protecting /mcp, /v2/*, /summary
 #   ALLOWED_EMAIL      the one admin email allowed through Access
-#   PUBKEY_<HOST>      optional, order-runner audit (/ingest) only: Ed25519 public key (base64 raw) per host
+#   PUBKEY_<HOST>      optional, order-runner audit (/ingest) only: Ed25519 public key (base64 raw) per host; a dash in the host name becomes _ (host-1 -> PUBKEY_HOST_1)
 # Secret (Settings > Variables > Encrypt):
 #   GITHUB_TOKEN       fine-grained, Contents read-only on DEFAULT_REPO (audit V4/V5)

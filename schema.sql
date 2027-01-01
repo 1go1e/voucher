@@ -96,7 +96,7 @@ CREATE TABLE IF NOT EXISTS stamps (
   agent TEXT NOT NULL,
   at TEXT NOT NULL,               -- ISO 8601 with offset, as the agent wrote it
   received_ms INTEGER NOT NULL,   -- ledger time; audits use this one
-  result TEXT NOT NULL,           -- done | rejected | blocked | failed | void
+  result TEXT NOT NULL,           -- done | rejected | blocked | failed (voiding is an admin action, not a stamp)
   note TEXT NOT NULL,
   output_path TEXT NOT NULL,
   output_commit TEXT NOT NULL,

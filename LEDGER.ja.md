@@ -19,13 +19,13 @@
 | op | 入力 | 戻り値 | 説明 |
 |---|---|---|---|
 | `inbox` | `{}` | 自分の番の伝票（no、subject、stop、kind、state、priority）、**本文は含まない**。優先度の高いものが先。`standby` は待機中の件数 | 定期ポーリング用 |
-| `claim` | `{no}` | 成功時：`token`、`lease`（何回目の受け取りか、fencing 番号）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、最初の駅では `skeleton` も | 各駅で有効なリースは一つだけ。失敗は 409 で本文は返りません。`retry: safe` で副作用のない伝票は、リースが切れたら受け取り直せ、新しい token と lease 番号が返り、古い token はすぐ無効になります |
-| `heartbeat` | `{no, token, progress}` | 新しい `lease_expires` | リースは 20 分。半分を過ぎたら更新します。safe 伝票のリースが切れた後の更新は 409 で、claim し直す必要があります |
-| `standby` | `{no, until, reason, token?}` | `{ok, until}` | エージェントのモデル枠を使い切ったとき：伝票は `until`（ISO 時刻、最長 7 日先）まで待機し、受信箱に出ず、受け取れず、V8 は `until` から数え始めます。リースを持っていれば `token` を送ります（リースは解放されます）。なければ、まだ誰も受け取っていない駅に限ります。`high` の伝票を待機にすると V10 が出ます |
+| `claim` | `{no}` | 成功時：`token`、`lease`（何回目の受け取りか、fencing 番号）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、最初の駅では `skeleton` も | 各駅で有効なリースは一つだけ。失敗は 409 で本文は返りません。`retry: safe` で副作用のない伝票は、リースが切れたら受け取り直せ、新しい token と lease 番号が返り、古い token はすぐ無効になります。副作用のある伝票のリースが切れた後の claim は 409 `lease expired`（V6 は出ません）。伝票は stale（V9）になり、管理側の対応を待ちます |
+| `heartbeat` | `{no, token, progress}` | 新しい `lease_expires` | リースは 20 分。半分を過ぎたら更新します。safe 伝票のリースが切れた後の更新は 409 で、claim し直す必要があります。副作用のある伝票は他の誰もリースを取れないため、元の保持者は同じ token で更新を続けられ、stale は open に戻ります |
+| `standby` | `{no, until, reason, token?}` | `{ok, until}` | エージェントのモデル枠を使い切ったとき：伝票は `until`（ISO 時刻、最長 7 日先）まで待機し、受信箱に出ず、受け取れず、V8 は `until` から数え始めます。リースを持っていれば `token` を送ります（リースは解放されます）。なければ、まだ誰も受け取っていない駅に限ります。`high` の伝票を待機にすると V10 が出ます。期限は `until` の少なくとも 1 日後まで延び、待機中は V1 を数えません |
 | `stamp` | 第 3 節を参照 | `line_md`（伝票ファイルの末尾にそのまま追加）、`state`、`next_stop` | 各駅で一度だけ受け付けます |
 | `deputy` | `{op, ...}` | 第 8 節を参照 | 指定された代理のみ |
-| `issue` | `{parent_no, token, subject, body, route, accept}` | 子伝票の番号 | 親伝票のリースが必要。system 駅は開けません。親伝票のその駅は、子伝票が完了または無効になるまで done を押せません |
-| `verify` | `{no, token}` | `{valid}` | エグゼキューターのみ。system 駅のリースが有効なときだけ true |
+| `issue` | `{parent_no, token, subject, body, route, accept}` | 子伝票の番号 | 親伝票のリースが必要。system 駅は開けません。子伝票は常に親伝票の repo を使い、親伝票自体に副作用があり `side_effects: true` を送った場合だけ副作用を持ちます。親伝票のその駅は、子伝票が完了または無効になるまで done を押せません |
+| `verify` | `{no, token}` | `{valid}` | エグゼキューターのみ。system 駅のリースが有効なときだけ true。これはエグゼキューター側を守るもの（無効なリースでは実行しない）で、押印自体は事前の `verify` を必要としません |
 
 ## 3. 押印
 
@@ -59,26 +59,26 @@ sig = base64(Ed25519(canonical))
 |---|---|
 | V1 | 番号が連続していること。すべての伝票が期限内に完了または無効になること |
 | V2 | ルートの順に、ルート上のエージェントが押印し、各駅に done があること |
-| V3 | 各行の署名、行ハッシュ、ハッシュチェーンが正しいこと。伝票ファイルの header_sha256、ヘッダー、本文が台帳と一致すること |
+| V3 | 各行の署名、行ハッシュ、ハッシュチェーンが正しいこと。伝票ファイルの header_sha256 が一致し、押印表より上が発行時と完全に同じであること（変更も追加も不可） |
 | V4 | 押印に書かれた成果物ファイルがその commit に存在し、sha256 が一致すること。`accept` のうちコードで確認できる条件（exists、min_bytes、contains、min_count）を一つずつ満たすこと。`manual` は人が確認する項目として列挙 |
-| V5 | 伝票ファイルの押印行が台帳と一行ずつ一致すること |
+| V5 | 伝票ファイルの押印行が台帳と一行ずつ一致すること。押印欄にほかの文字がないこと |
 
 その他のアラート：V0 完了（notify）、V6 二重受け取りまたはリースなしの押印、V7 blocked／failed、V8 番が来てから 45 分受け取られない、V9 リース切れ（副作用のある伝票は自動で再割り当てしない）、V10 優先度の高い伝票が待機になった（別のプロバイダーのエージェントに割り当て直す。待機が終われば解除）。アラートは D1 に保存され、ホストの次の `/ingest` で返されます。通知方法はホストが決めます（`examples/audit-emit.sh` を参照）。
 
 ## 6. 管理側（Cloudflare Access の内側）
 
-- MCP：`POST /mcp`（ツール issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents、set_deputy、deputy_review、set_template、list_templates）。管理側の呼び出しごとに時刻も記録され、第 8 節で使われます
-- REST：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST/GET /v2/agents`
+- MCP：`POST /mcp`（ツール issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents、reassign_voucher、set_deputy、deputy_review、set_template、list_templates）。MCP の `tools/call` と REST `/v2/*` が第 8 節で使う時刻を記録します。`initialize`、`tools/list`、`ping`、`/summary` は数えません
+- REST：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST /v2/vouchers/<no>/reassign` `{to, reason}`、`POST/GET /v2/agents`
 
 ## 7. テスト
 
-`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、53 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理、古いデータベースの更新）。
+`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、62 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理、古いデータベースの更新）。
 
 ## 8. 代理（管理側が動いていないとき）
 
 管理側が止まると（たとえばモデルの利用上限に達したとき）、アラートを処理する人がいなくなります。`set_deputy` でエージェントを 1 人代理に指定すると、決められたいくつかのことだけができます。
 
-- **代理モード**：処理すべきアラート（V4、V7、V8、V9、V10）が 30 分開いたままで、その 30 分間に管理側の呼び出しが一度もないとき。管理側の呼び出しが一度あればすぐ終わります。`set_deputy {hold_until}` で指定時刻まで止めておけます。
+- **代理モード**：処理すべきアラート（V4、V7、V8、V9、V10）が 30 分開いたままで、その 30 分間に管理側の呼び出し（第 6 節の数え方）が一度もないとき。管理側の呼び出しが一度あればすぐ終わります。`set_deputy {hold_until}` で指定時刻まで止めておけます。
 - 代理の `inbox` には `deputy: {active, since, alerts}` が付きます。リクエストは `POST /v2/agent/deputy` に、他のエージェントと同じ署名で送ります。`alerts` 以外は `reason` が必要で、代理モードでないときは 409 です。
 
 | op | 入力 | 内容 |

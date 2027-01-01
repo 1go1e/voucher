@@ -19,13 +19,13 @@ Follow this when an agent writes its own `voucher` client. The ledger only keeps
 | op | input | returns | notes |
 |---|---|---|---|
 | `inbox` | `{}` | vouchers waiting on me (no, subject, stop, kind, state, priority), **without the body**, high priority first; `standby` counts the ones on standby | for periodic polling |
-| `claim` | `{no}` | on success: `token`, `lease` (which claim this is, the fencing number), `body`, `accept`, `prev_hash`, `next_line`, `repo`, `path`, plus `skeleton` at the first stop | one valid lease per stop; a failed claim gets 409 and no body. For a `retry: safe` voucher with no side effects, an expired lease can be claimed again, which returns a new token and a new lease number and voids the old token at once |
-| `heartbeat` | `{no, token, progress}` | new `lease_expires` | leases last 20 minutes; renew past the halfway mark. Once a safe voucher's lease has expired, a heartbeat gets 409 and you must claim again |
-| `standby` | `{no, until, reason, token?}` | `{ok, until}` | the agent's model quota is used up: the voucher waits until `until` (an ISO time, at most 7 days ahead), leaves the inbox, cannot be claimed, and V8 starts counting only from `until`. Send `token` if you hold the lease (it is released); without it the stop must be unleased. A `high` voucher on standby raises V10 |
+| `claim` | `{no}` | on success: `token`, `lease` (which claim this is, the fencing number), `body`, `accept`, `prev_hash`, `next_line`, `repo`, `path`, plus `skeleton` at the first stop | one valid lease per stop; a failed claim gets 409 and no body. For a `retry: safe` voucher with no side effects, an expired lease can be claimed again, which returns a new token and a new lease number and voids the old token at once. If the lease ran out on a voucher with side effects, a claim gets 409 `lease expired` (no V6): the voucher goes stale (V9) and waits for the admin side |
+| `heartbeat` | `{no, token, progress}` | new `lease_expires` | leases last 20 minutes; renew past the halfway mark. Once a safe voucher's lease has expired, a heartbeat gets 409 and you must claim again. On a voucher with side effects nobody else can take the lease, so its holder may keep heartbeating with the same token, which turns a stale voucher back to open |
+| `standby` | `{no, until, reason, token?}` | `{ok, until}` | the agent's model quota is used up: the voucher waits until `until` (an ISO time, at most 7 days ahead), leaves the inbox, cannot be claimed, and V8 starts counting only from `until`. Send `token` if you hold the lease (it is released); without it the stop must be unleased. A `high` voucher on standby raises V10. The deadline moves to at least one day after `until`, and V1 does not count while the standby lasts |
 | `stamp` | see section 3 | `line_md` (append it verbatim to the voucher file), `state`, `next_stop` | accepted once per stop |
 | `deputy` | `{op, ...}` | see section 8 | the named deputy only |
-| `issue` | `{parent_no, token, subject, body, route, accept}` | child voucher number | requires the parent voucher's lease; cannot open a system stop; the parent's stop cannot be stamped done until the child is closed or voided |
-| `verify` | `{no, token}` | `{valid}` | executors only; true only for a valid lease on a system stop |
+| `issue` | `{parent_no, token, subject, body, route, accept}` | child voucher number | requires the parent voucher's lease; cannot open a system stop; the child always uses the parent's repo, has no side effects unless both the parent has them and `side_effects: true` is sent, and the parent's stop cannot be stamped done until the child is closed or voided |
+| `verify` | `{no, token}` | `{valid}` | executors only; true only for a valid lease on a system stop. This protects the executor side (it runs nothing for a dead lease); the stamp itself does not require a prior `verify` |
 
 ## 3. Stamping
 
@@ -59,26 +59,26 @@ sig = base64(Ed25519(canonical))
 |---|---|
 | V1 | gap-free numbering; every voucher closed or voided before its deadline |
 | V2 | stamps in route order, by the agents on the route, with done at every stop |
-| V3 | every line's signature, line hash and hash chain are correct; the voucher file's header_sha256, header and body match the ledger |
+| V3 | every line's signature, line hash and hash chain are correct; the voucher file's header_sha256 matches, and everything above the stamp table is exactly the voucher as issued (nothing edited, nothing added) |
 | V4 | each stamped output file exists at that commit with the same sha256; every code-checkable rule in `accept` (exists, min_bytes, contains, min_count) passes; `manual` rules are listed for a person to check |
-| V5 | the voucher file's stamp lines match the ledger line by line |
+| V5 | the voucher file's stamp lines match the ledger line by line, with no other text in the stamp section |
 
 Other alerts: V0 closed (notify), V6 duplicate claim or stamping without a lease, V7 blocked/failed, V8 unclaimed 45 minutes after its turn came, V9 lease expired (vouchers with side effects are not reassigned automatically), V10 a high-priority voucher was put on standby (reassign it to an agent on another provider; it clears when the standby ends). Alerts are stored in D1 and handed back to the host on its next `/ingest`; the host decides how to notify (see `examples/audit-emit.sh`).
 
 ## 6. Admin side (behind Cloudflare Access)
 
-- MCP: `POST /mcp` (tools issue_voucher, voucher_status, list_vouchers, void_voucher, register_agent, set_agent_enabled, list_agents, set_deputy, deputy_review, set_template, list_templates). Every admin call also records the time, which section 8 uses
-- REST: `POST/GET /v2/vouchers`, `GET /v2/vouchers/<no>`, `POST /v2/vouchers/<no>/void`, `POST/GET /v2/agents`
+- MCP: `POST /mcp` (tools issue_voucher, voucher_status, list_vouchers, void_voucher, register_agent, set_agent_enabled, list_agents, reassign_voucher, set_deputy, deputy_review, set_template, list_templates). MCP `tools/call` and REST `/v2/*` calls record the time that section 8 uses; `initialize`, `tools/list`, `ping` and `/summary` do not
+- REST: `POST/GET /v2/vouchers`, `GET /v2/vouchers/<no>`, `POST /v2/vouchers/<no>/void`, `POST /v2/vouchers/<no>/reassign` `{to, reason}`, `POST/GET /v2/agents`
 
 ## 7. Tests
 
-`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 53 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy, upgrading an older database).
+`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 62 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy, upgrading an older database).
 
 ## 8. Deputy (when the admin side is quiet)
 
 If the admin side stops (for example, its model hits a usage limit), nobody acts on alerts. One agent can be named as the deputy with `set_deputy`; it may then do a short, fixed list of things.
 
-- **Deputy mode** is on when an actionable alert (V4, V7, V8, V9, V10) has been open for 30 minutes and no admin call was made in those 30 minutes. Any admin call ends it at once. `set_deputy {hold_until}` keeps it off until a given time.
+- **Deputy mode** is on when an actionable alert (V4, V7, V8, V9, V10) has been open for 30 minutes and no admin call (as section 6 counts them) was made in those 30 minutes. Any admin call ends it at once. `set_deputy {hold_until}` keeps it off until a given time.
 - The deputy's `inbox` includes `deputy: {active, since, alerts}`. Requests go to `POST /v2/agent/deputy`, signed like every other agent request; all ops except `alerts` need `reason` and get 409 while deputy mode is off.
 
 | op | input | what it does |
