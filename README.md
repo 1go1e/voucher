@@ -183,6 +183,7 @@ stateDiagram-v2
    | `TZ_OFFSET_MINUTES` | 傳票號碼和顯示用的時差（分鐘），例如 UTC+8 填 `480` |
    | `ACCESS_TEAM`、`ACCESS_AUD`、`ALLOWED_EMAIL` | Access 的 team URL、應用程式的 AUD、唯一允許的管理者 email |
    | `GITHUB_TOKEN` | 加密的 Secret；fine-grained，只對 `DEFAULT_REPO` 開 Contents 唯讀 |
+   | `GITHUB_TOKEN_<OWNER>` | 選填，加密的 Secret。傳票放在另一個帳號或組織的 repo 時用：一把 fine-grained token 只能涵蓋一個擁有者，所以每個擁有者一把，只開那幾個 repo 的 Contents 唯讀。`<OWNER>` 是擁有者名稱轉大寫、其他字元換成 `_`（`acme-lab/notes` → `GITHUB_TOKEN_ACME_LAB`）；沒設的擁有者用 `GITHUB_TOKEN` |
    | `LEDGER_NAME` | 選填，MCP 伺服器名稱（預設 `voucher`） |
    | `PUBKEY_<HOST>` | 選填，只有收單器稽核用：各主機的公鑰 |
 

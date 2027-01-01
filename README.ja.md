@@ -183,6 +183,7 @@ stateDiagram-v2
    | `TZ_OFFSET_MINUTES` | 伝票番号と表示に使う時差（分）。例：UTC+8 なら `480` |
    | `ACCESS_TEAM`、`ACCESS_AUD`、`ALLOWED_EMAIL` | Access のチーム URL、アプリケーションの AUD、許可する唯一の管理者メール |
    | `GITHUB_TOKEN` | 暗号化した Secret。fine-grained で、`DEFAULT_REPO` の Contents 読み取りだけ |
+   | `GITHUB_TOKEN_<OWNER>` | 任意、暗号化した Secret。別のユーザーや組織の repo に伝票を置くときに使います。fine-grained token は持ち主ひとりしか対象にできないので、持ち主ごとに 1 本、その repo の Contents 読み取りだけにします。`<OWNER>` は持ち主名を大文字にし、それ以外の文字を `_` にしたもの（`acme-lab/notes` → `GITHUB_TOKEN_ACME_LAB`）。設定のない持ち主には `GITHUB_TOKEN` を使います |
    | `LEDGER_NAME` | 任意。MCP サーバー名（既定は `voucher`） |
    | `PUBKEY_<HOST>` | 任意。受注処理の監査専用：各ホストの公開鍵 |
 

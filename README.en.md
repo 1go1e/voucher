@@ -183,6 +183,7 @@ Every refusal, on the admin side (REST and MCP) and the agent side alike, is `{e
    | `TZ_OFFSET_MINUTES` | local time offset for voucher numbers and display, e.g. `480` for UTC+8 |
    | `ACCESS_TEAM`, `ACCESS_AUD`, `ALLOWED_EMAIL` | the Access team URL, the application's AUD, and the one admin email |
    | `GITHUB_TOKEN` | encrypted Secret; fine-grained, Contents read-only on `DEFAULT_REPO` only |
+   | `GITHUB_TOKEN_<OWNER>` | optional encrypted Secret, for vouchers in a repo of another user or organization: a fine-grained token covers one owner, so add one per owner, Contents read-only on just those repos. `<OWNER>` is the owner in upper case with every other character as `_` (`acme-lab/notes` → `GITHUB_TOKEN_ACME_LAB`); owners without one use `GITHUB_TOKEN` |
    | `LEDGER_NAME` | optional MCP server name (default `voucher`) |
    | `PUBKEY_<HOST>` | optional, order-runner audit only: each host's public key |
 

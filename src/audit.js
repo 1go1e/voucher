@@ -1,7 +1,7 @@
 import { voidVoucher } from './admin.js';
 import { currentStop } from './agent.js';
 import { DAY, MIN, sha256hex } from './core.js';
-import { GH_PAUSE_KEY, checkRules, ghFile, newGhRun, sha256bytes } from './github.js';
+import { GH_PAUSE_KEY, checkRules, ghFile, newGhRun, ownerTokenName, sha256bytes, tokenFor } from './github.js';
 import { issueVoucher, logEvent } from './issue.js';
 import { AUDIT_CACHE_DAYS, AUDIT_RETURN_AFTER_MS, MAX_AUDIT_RETURNS, MAX_LEASE_MS, UNCLAIMED_ALERT_MS, beforeStamps, localIso, nowIso, stampCanonical, verifyEd25519 } from './ledger-base.js';
 import { raise } from './orders.js';
@@ -34,8 +34,8 @@ export async function auditVoucher(env, v, now, gh = newGhRun()) {
   if (Object.keys(doneAt).length !== route.length) problems.push('V2 a stop has no done stamp');
 
   // V4 + V5 need the repo
-  if (!env.GITHUB_TOKEN) {
-    return { ok: false, pending: 'no-token', problems, notes: ['V4 and V5 need GITHUB_TOKEN to read the repo'] };
+  if (!tokenFor(env, v.repo)) {
+    return { ok: false, pending: 'no-token', problems, notes: [`V4 and V5 need ${ownerTokenName(v.repo)} or GITHUB_TOKEN to read the repo`] };
   }
   const file = await ghFile(env, v.repo, v.path, null, gh);
   if (file.error) return { ok: false, pending: file.error, rateLimited: file.rateLimited, problems, notes };
