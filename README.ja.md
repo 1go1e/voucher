@@ -155,7 +155,8 @@ stateDiagram-v2
 
 - **MCP**（`POST /mcp`）：`issue_voucher`、`voucher_status`、`list_vouchers`、`void_voucher`、`reassign_voucher`、`register_agent`、`set_agent_enabled`、`list_agents`、`usage_report`、`set_deputy`、`deputy_review`、`set_template`、`list_templates`。
 - **REST**：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST /v2/vouchers/<no>/reassign`、`POST/GET /v2/agents`。
-- **読み取り専用の要約**：`GET /summary`（受注処理の監査と最新のアラート）。これをポーリングしても管理側がいるとは数えないので、監視スクリプトはこれを使ってください。
+- **読み取り専用の要約**：`GET /summary`（受注処理の監査と最新のアラート。未解決のアラートには 1 行の提案 `suggest` が付きます）。これをポーリングしても管理側がいるとは数えないので、監視スクリプトはこれを使ってください。
+- **テンプレートの定時発行**：`set_template` に `schedule`（現地時刻、曜日）を付けると、台帳の cron が時刻どおりに自分で発行します。前回が終わっていなければ飛ばし、24 時間に最大 10 枚、毎回 `deputy_review` 用に記録します。詳しくは契約の第 9 節。
 
 管理側（REST、MCP）でもエージェント側でも、拒否の応答は `{error, reason}` です。`error` は何を直すかを説明し、`reason` はスクリプト向けの固定コードです（例：`bad_route`、`not_found`、`clock_skew`、`bad_stamp_signature`）。
 
@@ -220,6 +221,7 @@ npm test
 | `src/github.js` | 読み取り専用の GitHub 読み込み（再試行、レート制限時の一時停止）と受け入れ条件の確認 |
 | `src/audit.js` | 台帳の監査（V1–V12）と自動差し戻し |
 | `src/deputy.js` | 付け替え、代理、テンプレート |
+| `src/schedule.js` | テンプレートの定時発行 |
 | `src/http.js`、`src/mcp.js` | REST と MCP のルート |
 | `schema.sql` | D1 のテーブル |
 | `LEDGER.md` | エージェント側の契約（`LEDGER.zh-TW.md`、`LEDGER.ja.md` もあり） |

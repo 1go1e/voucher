@@ -1,7 +1,7 @@
 import { listVouchers, registerAgent, setAgentEnabled, voidVoucher, voucherStatus } from './admin.js';
 import { usageReport } from './audit.js';
 import { LEDGER_NAME, json, reasonOf } from './core.js';
-import { adminReassign, deputyReview, setDeputy, setTemplate, touchAdmin } from './deputy.js';
+import { adminReassign, confGet, deputyReview, setDeputy, setTemplate, touchAdmin } from './deputy.js';
 import { issueVoucher } from './issue.js';
 import { localIso } from './ledger-base.js';
 
@@ -29,16 +29,17 @@ export const MCP_TOOLS = [
     inputSchema: { type: 'object', properties: { agent: { type: ['string', 'null'] }, hold_until: { type: ['string', 'null'] } } } },
   { name: 'deputy_review', description: 'What the deputy did that has not been reviewed yet (reassignments, resumed standbys, template vouchers, notes). mark_seen: true marks them reviewed.',
     inputSchema: { type: 'object', properties: { mark_seen: { type: 'boolean' } } } },
-  { name: 'set_template', description: 'Add or replace a voucher template the deputy may issue (always without side effects, no system stops); remove: true deletes it. id is lowercase with dashes.',
+  { name: 'set_template', description: 'Add or replace a voucher template the deputy may issue (always without side effects, no system stops); remove: true deletes it. id is lowercase with dashes. schedule {at: "HH:MM" or up to six of them, local time; days: ISO weekdays 1-7, default every day; skip_if_open: default true; paused} makes the ledger issue it by itself at those times (at most 10 scheduled vouchers per 24 hours, a slot over 2 hours late is skipped, each issue logged for deputy_review).',
     inputSchema: { type: 'object', required: ['id'], properties: { id: { type: 'string' }, subject: { type: 'string' }, body: { type: 'string' },
       route: { type: 'array', items: { type: 'object', required: ['agent'], properties: { agent: { type: 'string' }, kind: { type: 'string' } } } },
       accept: { type: 'object' }, retry: { type: 'string', enum: ['never', 'safe'] }, notify: { type: 'boolean' },
-      priority: { type: 'string', enum: ['high', 'normal', 'low'] }, repo: { type: 'string' }, remove: { type: 'boolean' } } } },
+      priority: { type: 'string', enum: ['high', 'normal', 'low'] }, repo: { type: 'string' }, remove: { type: 'boolean' },
+      schedule: { type: 'object', properties: { at: { type: ['string', 'array'], items: { type: 'string' } }, days: { type: 'array', items: { type: 'integer', minimum: 1, maximum: 7 } }, skip_if_open: { type: 'boolean' }, paused: { type: 'boolean' } } } } } },
   { name: 'usage_report', description: 'Model, tokens and time the agents reported on their stamps, summed by agent or by model since an ISO time (default 7 days).',
     inputSchema: { type: 'object', properties: { since: { type: 'string' }, by: { type: 'string', enum: ['agent', 'model'] } } } },
   { name: 'reassign_voucher', description: 'Continue a voucher as a new one with another agent (or, when it is blocked, failed or audit_failed, the same agent) and void the old one with replaced_by. Works from open, stale, blocked, failed and audit_failed: the way out of every unfinished state. It starts at the current stop; for audit_failed it starts at stop (optional), else the first stop the audit named, else stop 1. A past deadline is moved to at least a day ahead; the automatic-return count carries over. reason is required.',
     inputSchema: { type: 'object', required: ['no', 'to', 'reason'], properties: { no: { type: 'string' }, to: { type: 'string' }, reason: { type: 'string' }, stop: { type: 'integer', minimum: 1, description: 'audit_failed only: the stop to continue from' } } } },
-  { name: 'list_templates', description: 'List the voucher templates the deputy may issue.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'list_templates', description: 'List the voucher templates the deputy may issue, with any schedule, its last slot and the last voucher it issued.', inputSchema: { type: 'object', properties: {} } },
 ];
 
 export async function mcpCall(env, email, name, args, now) {
@@ -59,7 +60,13 @@ export async function mcpCall(env, email, name, args, now) {
   if (name === 'set_template') return setTemplate(env, args, now);
   if (name === 'list_templates') {
     const { results } = await env.DB.prepare('SELECT id, spec FROM deputy_templates ORDER BY id').all();
-    return { templates: results.map((t) => ({ id: t.id, ...JSON.parse(t.spec) })) };
+    const out = [];
+    for (const t of results) {
+      const spec = JSON.parse(t.spec);
+      if (spec.schedule) { spec.schedule.last_slot = await confGet(env, `sched:${t.id}`); spec.schedule.last_no = await confGet(env, `sched_no:${t.id}`); }
+      out.push({ id: t.id, ...spec });
+    }
+    return { templates: out };
   }
   throw new Error(`unknown tool ${name}`);
 }
@@ -74,7 +81,7 @@ export async function mcpHandle(req, env, email, now) {
     const fail = (code, message) => ({ jsonrpc: '2.0', id: m.id, error: { code, message } });
     if (m.method === 'initialize') {
       return reply({ protocolVersion: m.params?.protocolVersion || '2025-06-18', capabilities: { tools: {} },
-        serverInfo: { name: LEDGER_NAME, version: '2.7.0' },
+        serverInfo: { name: LEDGER_NAME, version: '2.8.0' },
         instructions: 'Voucher ledger: issue, inspect and void vouchers, register agent public keys. It only keeps records and never runs any work.' });
     }
     if (m.method === 'ping') return reply({});

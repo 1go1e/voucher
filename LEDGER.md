@@ -106,3 +106,17 @@ If the admin side stops (for example, its model hits a usage limit), nobody acts
 | `note` | `{key, reason}` | records a note on an open alert; alerts still clear by their own rules |
 
 The deputy may create at most 5 vouchers in 24 hours (reassignments and templates together). It cannot void, register or disable agents, issue vouchers with side effects, change acceptance rules or delete anything. Vouchers it creates have `issued_by: deputy:<id>`. Everything it does goes into `deputy_log`; `list_vouchers` shows `deputy_unseen`, and `deputy_review {mark_seen}` lists the actions for the admin side to check.
+
+## 9. Scheduled templates
+
+A template registered with `set_template` may carry `schedule: {at, days, skip_if_open, paused}`. `at` is one to six local times `HH:MM` (the Worker's `TZ_OFFSET_MINUTES`), `days` the ISO weekdays 1 (Monday) to 7 (default every day). The cron issues a voucher from the template at each time, with `issued_by: ledger:schedule:<id>` and the slot at the end of its body. It only issues; the work is claimed, stamped and audited like any other voucher.
+
+- A slot is tried once. One more than 2 hours late (the cron was down) is skipped, not caught up.
+- `skip_if_open` (default true): while the template's previous voucher is not closed or void, the slot is skipped.
+- At most 10 scheduled vouchers in 24 hours, across all templates.
+- Templates never have side effects or system stops. `paused: true` stops a schedule; `set_template` without `schedule`, or `remove: true`, ends it.
+- Every issue and skip goes into `deputy_log` with agent `ledger:schedule`, so `deputy_review` shows it. `list_templates` shows each schedule's last slot and last voucher.
+
+## 10. Advice on alerts
+
+Each open alert in `/summary`, and in the deputy's `alerts`, carries `suggest`: one line on what could be done about it (for example, reassign for V8). It is advice only; nothing acts on it.

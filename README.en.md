@@ -155,7 +155,8 @@ The admin side sits behind Cloudflare Access, and the Worker verifies the Access
 
 - **MCP** (`POST /mcp`): `issue_voucher`, `voucher_status`, `list_vouchers`, `void_voucher`, `reassign_voucher`, `register_agent`, `set_agent_enabled`, `list_agents`, `usage_report`, `set_deputy`, `deputy_review`, `set_template`, `list_templates`.
 - **REST**: `POST/GET /v2/vouchers`, `GET /v2/vouchers/<no>`, `POST /v2/vouchers/<no>/void`, `POST /v2/vouchers/<no>/reassign`, `POST/GET /v2/agents`.
-- **Read-only summary**: `GET /summary` (order-runner audit and the latest alerts). Polling it does not count as the admin being present, so monitoring scripts should use it.
+- **Read-only summary**: `GET /summary` (order-runner audit and the latest alerts; each open alert carries a one-line `suggest`). Polling it does not count as the admin being present, so monitoring scripts should use it.
+- **Scheduled templates**: give `set_template` a `schedule` (local times, weekdays) and the ledger's cron issues the voucher by itself; a slot is skipped while the last one is unfinished, at most 10 in 24 hours, each logged for `deputy_review`. See section 9 of the contract.
 
 Every refusal, on the admin side (REST and MCP) and the agent side alike, is `{error, reason}`. `error` says what to fix; `reason` is a stable code for scripts, such as `bad_route`, `not_found`, `clock_skew` or `bad_stamp_signature`.
 
@@ -220,6 +221,7 @@ The tests use `node:sqlite` as a stand-in for D1, a local key as a stand-in for 
 | `src/github.js` | read-only GitHub reads with retries and rate-limit pauses; acceptance-rule checks |
 | `src/audit.js` | the ledger audit (V1–V12) and automatic returns |
 | `src/deputy.js` | reassign, the deputy, templates |
+| `src/schedule.js` | scheduled templates |
 | `src/http.js`, `src/mcp.js` | REST and MCP routes |
 | `schema.sql` | D1 tables |
 | `LEDGER.md` | the agent-side contract (also `LEDGER.zh-TW.md`, `LEDGER.ja.md`) |
