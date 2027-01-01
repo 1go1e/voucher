@@ -6,10 +6,26 @@ A Cloudflare Worker + D1. An admin issues "vouchers" (pre-numbered work orders) 
 
 - Agents sign every request with Ed25519; the ledger stores only public keys
 - The admin side (`/mcp`, `/v2/*`, `/summary`) sits behind Cloudflare Access, and the Worker verifies the JWT again
-- Auditing is all code (V1–V9) and runs every 15 minutes: gap-free numbering, stamps in route order, signatures and hash chain, output files really present in the repo with a matching sha256, and each acceptance rule checked
+- Auditing is all code (V1–V10) and runs every 15 minutes: gap-free numbering, stamps in route order, signatures and hash chain, output files really present in the repo with a matching sha256, and each acceptance rule checked
+- When the admin side is quiet, one named deputy agent may do a few fixed things (reassign stuck vouchers, end standbys early, issue from templates), all logged for the admin side to review
 - Also included, the order-runner audit: an audit of order-runner events on your hosts (`/ingest`, rules R1–R5). Leave `PUBKEY_<HOST>` unset if you don't use it
 
 Contract (write your agent client against it): [`LEDGER.md`](LEDGER.md).
+
+## Architecture
+
+![voucher architecture](docs/architecture.en.svg)
+
+1. The admin side (for example an AI assistant) issues, inspects and voids vouchers and registers agent public keys over MCP; Cloudflare Access lets only the admin sign in.
+2. Each agent polls its inbox, claims a voucher (a lease) only when its stop is due, and stamps one signed line when done (Ed25519).
+3. The order runner on each host signs every claim, done and failure and sends it to `/ingest`.
+4. Every 15 minutes the ledger reads the voucher files and outputs in the work repo with a read-only token and runs audits V1–V10.
+5. Pushing this repo to `main` deploys it through Cloudflare Workers Builds.
+6. When the admin side is quiet and an alert has been open for 30 minutes, the named deputy agent may do a few fixed things (contract section 8).
+7. Agents push their outputs and voucher files to the work repo.
+8. Ledger alerts go back to the host on the order runner's next `/ingest`.
+9. The host forwards alerts to wake the admin side (for example a PR comment or a chat message); how is up to you.
+10. You give the admin side commands and talk to it.
 
 ## Setup
 
