@@ -879,7 +879,9 @@ async function reaudit2(no) { const at0 = JSON.stringify(auditOf(no));
 // disabled agent, old endpoints untouched
 { await tool('set_agent_enabled', { id: 'reviewer@host2', enabled: false }); const [st] = await agent('reviewer@host2', 'inbox'); assert.equal(st, 403); ok('disabled agent refused'); }
 { const r = await worker.fetch(new Request(BASE + '/health'), env); assert.equal(r.status, 200);
-  const r2 = await worker.fetch(new Request(BASE + '/ingest', { method: 'POST', body: '{}' }), env); assert.equal(r2.status, 403); ok('/health and /ingest respond'); }
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(await r.text(), `ok ${pkg.version}\n`, '/health reports the same version as package.json');
+  const r2 = await worker.fetch(new Request(BASE + '/ingest', { method: 'POST', body: '{}' }), env); assert.equal(r2.status, 403); ok('/health reports the version, /health and /ingest respond'); }
 { const l = await tool('list_vouchers', {}); assert.equal(l.gap_free, true); ok(`numbering still gap-free (${l.issued_total} issued)`); }
 { const s = await tool('voucher_status', { no: V.no }); assert.equal(s.stamps.length, 4); assert.equal(s.state, 'closed'); ok('voucher_status shows the whole route'); }
 

@@ -175,7 +175,7 @@ stateDiagram-v2
 ## セットアップ
 
 1. D1 データベースを作り、D1 コンソールで `schema.sql` を一度実行します。
-2. Worker のドメインに Cloudflare Access アプリケーションを作り、少なくとも `/mcp`、`/v2/vouchers*`、`/v2/agents*`、`/summary` を対象にして、チーム URL と AUD を控えます。`/v2/agent/*`、`/ingest`、`/health` は Access なしで到達できる必要があります（エージェントは署名で認証します）。
+2. Worker のドメインに Cloudflare Access アプリケーションを作り、少なくとも `/mcp`、`/v2/vouchers*`、`/v2/agents*`、`/summary` を対象にして、チーム URL と AUD を控えます。`/v2/agent/*`、`/ingest`、`/health` は Access なしで到達できる必要があります（エージェントは署名で認証します）。`/health` は `ok <バージョン>` を返すので、稼働中の台帳と main のバージョンを比べられます。
 3. デプロイ方法はどちらか：
    - 手動：`wrangler.toml.example` を `wrangler.toml` にコピーし、D1 の id を入れて `npx wrangler deploy`。
    - GitHub から（Workers Builds）：Worker をこの repo の `main` につなぎ、ビルドコマンドを `node scripts/gen-wrangler.mjs`、ビルド変数を `WORKER_NAME`、`D1_DATABASE_NAME`、`D1_DATABASE_ID` に設定します。アカウント id もデータベース id も repo には入りません。
@@ -227,6 +227,7 @@ npm test
 | `src/deputy.js` | 付け替え、代理、テンプレート |
 | `src/schedule.js` | テンプレートの定時発行 |
 | `src/names.js` | 成果物のファイル名検査（命名フェンス） |
+| `src/version.js` | 台帳のバージョン（`/health` と MCP で共用） |
 | `src/http.js`、`src/mcp.js` | REST と MCP のルート |
 | `schema.sql` | D1 のテーブル |
 | `LEDGER.md` | エージェント側の契約（`LEDGER.zh-TW.md`、`LEDGER.ja.md` もあり） |
