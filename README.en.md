@@ -240,6 +240,7 @@ The tests use `node:sqlite` as a stand-in for D1, a local key as a stand-in for 
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent) (Nous Research): a Hermes Agent instance wrote the agent-side voucher client (a skill) against `LEDGER.md` and ran the pilot vouchers end to end, from claim and self-check through signed stamps to a passed audit, including lease fencing and canon 2 signatures.
 - [OpenClaw](https://github.com/openclaw/openclaw): an OpenClaw agent runs a second client against the same contract, which shows the contract is not tied to one platform.
 - Code and docs written with [Claude Code](https://claude.com/claude-code).
+- Poverty, for limiting the author's imagination.
 
 ## License
 
