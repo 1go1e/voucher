@@ -1,4 +1,5 @@
 import { DAY, HOUR, KINDS, MAX_BODY, MAX_EVENTS, MIN, ORDER_RE, SKEW_MS, SOURCES, TZ_MS, VMS, json, sha256hex, verifyVm } from './core.js';
+import { suggestFor } from './ledger-base.js';
 
 // ---------------------------------------------------------------- ingest
 export async function ingest(req, env) {
@@ -227,5 +228,7 @@ export async function summary(env) {
   const { results: events } = await env.DB.prepare(
     "SELECT vm, kind, order_id, at, source, open_no, detail FROM events WHERE kind<>'tick' ORDER BY at_ms DESC LIMIT 50"
   ).all();
-  return json({ now: new Date(now).toISOString(), vms, alerts, events });
+  // each open alert carries one line of advice (suggest); nothing acts on it
+  const withAdvice = alerts.map((a) => (a.resolved_ms ? a : { ...a, suggest: suggestFor(a.rule) }));
+  return json({ now: new Date(now).toISOString(), vms, alerts: withAdvice, events });
 }

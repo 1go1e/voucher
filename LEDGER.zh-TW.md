@@ -106,3 +106,17 @@ sig = base64(Ed25519(canonical))
 | `note` | `{key, reason}` | 在開著的警報上記一句；警報照原規則消失 |
 
 代理 24 小時內最多開 5 張（改派和範本合計）。不能作廢、登記或停用 agent、開有副作用的傳票、改驗收條件或刪任何東西。它開的傳票 `issued_by` 是 `deputy:<id>`。做過的每件事都寫進 `deputy_log`；`list_vouchers` 會顯示 `deputy_unseen`，`deputy_review {mark_seen}` 列出給管理端補看。
+
+## 9. 範本定時開單
+
+用 `set_template` 登記的範本可以帶 `schedule: {at, days, skip_if_open, paused}`。`at` 是一到六個當地時間 `HH:MM`（依 Worker 的 `TZ_OFFSET_MINUTES`），`days` 是 ISO 星期 1（週一）到 7（預設每天）。cron 會在每個時間用範本開一張傳票，`issued_by` 是 `ledger:schedule:<id>`，內文最後註明是哪個時段。帳本只開單；領單、蓋章、稽核都跟其他傳票一樣。
+
+- 每個時段只試一次。晚了超過 2 小時（cron 停過）的時段直接略過，不補開。
+- `skip_if_open`（預設 true）：範本上一張傳票還沒 closed 或 void 時，這個時段略過。
+- 所有範本合計，24 小時內最多 10 張。
+- 範本一律沒有副作用、沒有 system 站。`paused: true` 暫停；`set_template` 不帶 `schedule` 或 `remove: true` 就結束。
+- 每次開單和略過都記進 `deputy_log`（agent 是 `ledger:schedule`），`deputy_review` 看得到。`list_templates` 會列出每個排程最後的時段和最後一張傳票。
+
+## 10. 警報的建議動作
+
+`/summary` 和代理 `alerts` 裡每個開著的警報都帶 `suggest`：一行建議可以怎麼處理（例如 V8 建議改派）。只是建議，不會自己執行。

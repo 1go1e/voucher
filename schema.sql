@@ -121,7 +121,7 @@ CREATE TABLE IF NOT EXISTS deputy_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   at_ms INTEGER NOT NULL,
   agent TEXT NOT NULL,
-  op TEXT NOT NULL,               -- note | resume | reassign | issue_template
+  op TEXT NOT NULL,               -- note | resume | reassign | issue_template; agent ledger:schedule: issue | skip
   no TEXT,
   detail TEXT,                    -- small JSON
   seen_ms INTEGER                 -- set when the admin side reviewed it

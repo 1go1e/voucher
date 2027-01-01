@@ -1,7 +1,8 @@
 import { voidVoucher } from './admin.js';
+import { parseSchedule } from './schedule.js';
 import { DAY } from './core.js';
 import { issueVoucher, logEvent, parseAccept, parseRoute } from './issue.js';
-import { DEPUTY_AFTER_MS, DEPUTY_DAILY, DEPUTY_RULES, MAX_VOUCHER_BODY, PRIORITIES, REASSIGNABLE, REASSIGN_RULES, TEMPLATE_RE, VOUCHER_RE, localIso, nowIso } from './ledger-base.js';
+import { DEPUTY_AFTER_MS, DEPUTY_DAILY, DEPUTY_RULES, suggestFor, MAX_VOUCHER_BODY, PRIORITIES, REASSIGNABLE, REASSIGN_RULES, TEMPLATE_RE, VOUCHER_RE, localIso, nowIso } from './ledger-base.js';
 
 // ---------------------------------------------------------------- deputy (admin unavailable)
 // When an actionable alert has been open for DEPUTY_AFTER_MS and nobody has called the admin side in that time,
@@ -30,7 +31,7 @@ export async function deputyState(env, now) {
   const active = !!agent && enabled && hold <= now && quietAdmin && ripe.length > 0;
   return { agent, agent_enabled: enabled, active, hold_until: hold > now ? nowIso(hold) : null, last_admin: lastAdmin ? nowIso(lastAdmin) : null,
     since: active ? nowIso(Math.max(ripe[0].first_ms, lastAdmin) + DEPUTY_AFTER_MS) : null,
-    alerts: results.map((a) => ({ key: a.key, rule: a.rule, no: a.order_id, message: a.message, since: nowIso(a.first_ms) })) };
+    alerts: results.map((a) => ({ key: a.key, rule: a.rule, no: a.order_id, message: a.message, since: nowIso(a.first_ms), suggest: suggestFor(a.rule) })) };
 }
 
 export async function deputyLog(env, agent, op, no, detail, now) {
@@ -94,7 +95,7 @@ export async function agentDeputy(env, agent, input, now) {
     const t = await env.DB.prepare('SELECT spec FROM deputy_templates WHERE id=?').bind(id).first();
     if (!t) return [404, { error: 'no such template' }];
     if (await deputyQuota(env, now) <= 0) return [429, { error: `deputy limit: ${DEPUTY_DAILY} vouchers per 24 hours` }];
-    const spec = JSON.parse(t.spec);
+    const { schedule, ...spec } = JSON.parse(t.spec); // eslint-disable-line no-unused-vars
     try {
       const nv = await issueVoucher(env, by, { ...spec, body: `${spec.body}\n\n(Issued by the deputy from template ${id}. Reason: ${reason})`, side_effects: false }, now);
       await deputyLog(env, agent.id, 'issue_template', nv.no, { template: id, reason }, now);
@@ -206,6 +207,8 @@ export async function setTemplate(env, input, now) {
     retry: input.retry === 'safe' ? 'safe' : 'never', notify: !!input.notify,
     priority: PRIORITIES.includes(input.priority) ? input.priority : 'normal' };
   if (input.repo) spec.repo = String(input.repo);
+  const schedule = parseSchedule(input.schedule);
+  if (schedule) spec.schedule = schedule;
   await env.DB.prepare('INSERT INTO deputy_templates (id, spec, created_ms) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET spec=excluded.spec')
     .bind(id, JSON.stringify(spec), now).run();
   return { id, ...spec, side_effects: false };

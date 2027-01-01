@@ -26,6 +26,8 @@ export const DEPUTY_TABLES = [
 ];
 export const AUDIT_CACHE_DAYS = 30;
 export const DEPUTY_AFTER_MS = 30 * MIN;         // an actionable alert open this long with no admin call -> deputy mode
+export const SCHEDULE_DAILY = 10;                // vouchers the ledger may issue from scheduled templates per 24 hours
+export const SCHEDULE_LATE_MS = 2 * HOUR;        // a slot later than this (cron down) is skipped, not caught up
 export const DEPUTY_DAILY = 5;                   // vouchers a deputy may create per 24 hours (reissues + templates)
 export const DEPUTY_RULES = ['V4', 'V7', 'V8', 'V9', 'V10'];
 export const REASSIGN_RULES = ['V4', 'V7', 'V8', 'V9', 'V10'];
@@ -119,3 +121,24 @@ export async function verifyEd25519(pubB64, msg, sigB64) {
     return await crypto.subtle.verify({ name: 'Ed25519' }, key, b64ToBytes(sigB64), new TextEncoder().encode(msg));
   } catch { return false; }
 }
+
+// One line per open alert on what the admin side (or the deputy) could do about it. Advice only: nothing acts on it.
+export const SUGGEST = {
+  V0: 'nothing to do: closed and audited (notify)',
+  V1: 'check the deadline or the numbering; extend, void or finish the voucher',
+  V4: 'read the audit problems; reassign from the named stop, or void',
+  V5: 'wait: the audit is pending (file not pushed yet, no token or GitHub paused)',
+  V6: 'check whether the work ran twice; the later stamp was refused',
+  V7: 'read the note; reassign (same or another agent) or void',
+  V8: 'nobody claimed it; check the agent is running, or reassign',
+  V9: 'lease expired: with side effects check what was done before reassigning (admin only); otherwise reassign',
+  V10: 'high priority on standby: reassign to an agent on another provider',
+  V11: 'returned automatically after a failed audit; watch the new voucher',
+  V12: 'the executor refused: check the lease and the stop kind',
+  R1: 'an order ran again after it was done: check whether that was meant',
+  R2: 'an order is looping or failing repeatedly: stop it and read its reports',
+  R3: 'an order was acknowledged but never finished: check the host',
+  R4: 'the order-runner stopped reporting: check the host',
+  R5: 'the order-runner has been paused for 2 hours: check memory on the host',
+};
+export const suggestFor = (rule) => SUGGEST[rule] || null;

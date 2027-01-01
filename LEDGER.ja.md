@@ -106,3 +106,17 @@ sig = base64(Ed25519(canonical))
 | `note` | `{key, reason}` | 開いているアラートにメモを残します。アラートは元の規則どおりに消えます |
 
 代理が 24 時間に作れる伝票は最大 5 枚（付け替えとテンプレートの合計）。無効化、エージェントの登録や停止、副作用のある伝票の発行、受け入れ条件の変更、削除はできません。代理が作った伝票は `issued_by: deputy:<id>` になります。行ったことはすべて `deputy_log` に記録され、`list_vouchers` に `deputy_unseen` が出て、`deputy_review {mark_seen}` で管理側が確認します。
+
+## 9. テンプレートの定時発行
+
+`set_template` で登録したテンプレートに `schedule: {at, days, skip_if_open, paused}` を付けられます。`at` は現地時刻 `HH:MM` を 1〜6 個（Worker の `TZ_OFFSET_MINUTES` に従う）、`days` は ISO の曜日 1（月曜）〜7（既定は毎日）。cron がその時刻ごとにテンプレートから伝票を 1 枚発行し、`issued_by` は `ledger:schedule:<id>`、本文の最後にどの時刻分かを書きます。台帳は発行するだけで、受け取り・押印・監査はほかの伝票と同じです。
+
+- 各時刻は 1 回だけ試します。2 時間より遅れた時刻（cron が止まっていた）は飛ばし、後から発行しません。
+- `skip_if_open`（既定 true）：前回の伝票が closed か void でないあいだは、その時刻を飛ばします。
+- すべてのテンプレートを合わせて 24 時間に最大 10 枚。
+- テンプレートは常に副作用なし、system 区間なし。`paused: true` で一時停止、`schedule` なしの `set_template` か `remove: true` で終了します。
+- 発行も見送りもすべて `deputy_log`（agent は `ledger:schedule`）に記録され、`deputy_review` で見られます。`list_templates` は各スケジュールの最後の時刻と最後の伝票を示します。
+
+## 10. アラートへの提案
+
+`/summary` と代理の `alerts` にある未解決のアラートには、それぞれ `suggest`（どう対処できるかの 1 行、例：V8 なら付け替え）が付きます。提案だけで、何も自動では動きません。

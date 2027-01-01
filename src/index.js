@@ -1,5 +1,6 @@
 import { verifyAccess } from './access.js';
 import { ledgerCron } from './audit.js';
+import { runSchedules } from './schedule.js';
 import { configure, json } from './core.js';
 import { ledgerRoute } from './http.js';
 import { upgradeSchema } from './ledger-base.js';
@@ -26,6 +27,7 @@ export default {
       // each part runs on its own: one throwing must not skip the other
       try { await reconcile(env); } catch (e) { console.log('reconcile', e && e.message); }
       try { await ledgerCron(env); } catch (e) { console.log('ledgerCron', e && e.message); }
+      try { await runSchedules(env); } catch (e) { console.log('runSchedules', e && e.message); }
     })());
   },
 };

@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import worker from '../src/index.js';
 import { stable, stampCanonical } from '../src/ledger-base.js';
 import { ghFile, ownerTokenName, tokenFor } from '../src/github.js';
+import { dueSlot, parseSchedule } from '../src/schedule.js';
 
 const here = new URL('..', import.meta.url);
 const subtle = crypto.subtle;
@@ -13,6 +14,7 @@ let clock = Date.parse('2026-12-31T03:00:00Z');
 const realNow = Date.now;
 Date.now = () => clock;
 const advance = (ms) => { clock += ms; };
+const DAY = 24 * 60 * 60 * 1000;
 
 // ---------------- fake D1
 function makeD1() {
@@ -769,6 +771,58 @@ async function reaudit2(no) { const at0 = JSON.stringify(auditOf(no));
   assert.deepEqual(Object.keys(row).sort(), ['at_ms', 'fails', 'key', 'manual', 'sha256', 'size']); assert.ok(!JSON.stringify(row).includes('no match here'));
   assert.match(JSON.parse(env.DB.raw.prepare('SELECT audit FROM vouchers WHERE no=?').get(t.no).audit).problems[0], /does not contain "needle"/);
   ok('verdict cache: an output at a commit is read once, no file content is kept, the voucher file is read every audit'); }
+
+// scheduled templates: the ledger issues a template voucher at set local times
+{ assert.throws(() => parseSchedule({ at: '25:00' }), /schedule.at/); assert.throws(() => parseSchedule({ at: '09:00', days: [0] }), /schedule.days/);
+  assert.deepEqual(parseSchedule({ at: ['18:00', '09:00', '09:00'] }), { at: ['09:00', '18:00'], skip_if_open: true, paused: false });
+  // UTC+8: 09:00 local is 01:00Z
+  const s9 = parseSchedule({ at: '09:00' });
+  assert.equal(dueSlot(s9, Date.parse('2027-01-05T00:59:00Z')), null, 'not yet');
+  assert.equal(dueSlot(s9, Date.parse('2027-01-05T01:10:00Z')).key, '2027-01-05 09:00');
+  assert.equal(dueSlot(s9, Date.parse('2027-01-05T03:30:00Z')), null, 'over 2 hours late: skipped');
+  assert.equal(dueSlot(parseSchedule({ at: '09:00', days: [6, 7] }), Date.parse('2027-01-05T01:10:00Z')), null, '2027-01-05 is a Tuesday');
+  assert.equal(dueSlot(parseSchedule({ at: '23:50' }), Date.parse('2027-01-05T16:20:00Z')).key, '2027-01-05 23:50', 'a slot before local midnight, seen after it');
+  ok('schedule: times, weekdays, late slots and midnight'); }
+{ const local = new Date(clock - 5 * 60 * 1000 + 480 * 60 * 1000).toISOString().slice(11, 16);
+  assert.ok((await tool('set_template', { id: 'bad-sched', subject: 's', body: 'b', route: [{ agent: 'writer@host1' }], schedule: { at: 'noon' } })).error);
+  const t = await tool('set_template', { id: 'daily-check', subject: 'daily check', body: 'look and report', route: [{ agent: 'writer@host1' }],
+    accept: { 1: [{ type: 'exists' }] }, retry: 'safe', schedule: { at: local } });
+  assert.equal(t.schedule.at[0], local); assert.equal(t.side_effects, false);
+  const mine = () => env.DB.raw.prepare("SELECT no, state FROM vouchers WHERE issued_by='ledger:schedule:daily-check' ORDER BY seq").all();
+  await cron(); assert.equal(mine().length, 1, 'issued once');
+  const first = mine()[0].no;
+  assert.match(env.DB.raw.prepare('SELECT body, side_effects FROM vouchers WHERE no=?').get(first).body, /Issued on schedule from template daily-check/);
+  assert.equal(env.DB.raw.prepare('SELECT side_effects FROM vouchers WHERE no=?').get(first).side_effects, 0);
+  await cron(); assert.equal(mine().length, 1, 'same slot: not again');
+  advance(DAY); await cron(); assert.equal(mine().length, 1, 'previous still open: skipped');
+  await tool('void_voucher', { no: first, reason: 'test' });
+  advance(DAY); await cron(); assert.equal(mine().length, 2, 'previous finished: issued again');
+  const lt = (await tool('list_templates', {})).templates.find((x) => x.id === 'daily-check');
+  assert.equal(lt.schedule.last_no, mine()[1].no); assert.ok(lt.schedule.last_slot);
+  const rv = await tool('deputy_review', { mark_seen: true });
+  assert.ok(rv.unseen.some((u) => u.agent === 'ledger:schedule' && u.op === 'issue'));
+  assert.ok(rv.unseen.some((u) => u.agent === 'ledger:schedule' && u.op === 'skip' && /still open/.test(u.detail.why)));
+  await tool('void_voucher', { no: mine()[1].no, reason: 'test' });
+  await tool('set_template', { id: 'daily-check', subject: 'daily check', body: 'look and report', route: [{ agent: 'writer@host1' }], schedule: { at: local, paused: true } });
+  advance(DAY); await cron(); assert.equal(mine().length, 2, 'paused: nothing issued');
+  await tool('set_template', { id: 'daily-check', remove: true });
+  ok('scheduled template: issued by the cron once per slot, skipped while the last one is open, paused stops it, all logged for review'); }
+{ await tool('set_template', { id: 'burst', subject: 'burst', body: 'b', route: [{ agent: 'writer@host1' }], retry: 'safe',
+    schedule: { at: ['00:00', '04:00', '08:00', '12:00', '16:00', '20:00'], skip_if_open: false } });
+  for (let i = 0; i < 12; i++) { advance(4 * 60 * 60 * 1000); await cron(); }
+  const n = env.DB.raw.prepare("SELECT COUNT(*) AS n FROM vouchers WHERE issued_by LIKE 'ledger:schedule:%' AND issued_ms > ?").get(clock - DAY).n;
+  assert.ok(n <= 10, `at most 10 in 24 hours (got ${n})`);
+  for (const r of env.DB.raw.prepare("SELECT no FROM vouchers WHERE issued_by='ledger:schedule:burst' AND state NOT IN ('closed','void')").all()) await tool('void_voucher', { no: r.no, reason: 'test' });
+  await tool('set_template', { id: 'burst', remove: true });
+  ok('scheduled vouchers are capped per 24 hours'); }
+// deputy alerts and /summary carry one line of advice
+{ const [st, d] = await agent('deputy@host2', 'deputy', { op: 'alerts' });
+  if (st === 200 && d.alerts.length) assert.ok(d.alerts.every((a) => 'suggest' in a));
+  const r = await worker.fetch(new Request(BASE + '/summary', { headers: { 'Cf-Access-Jwt-Assertion': await accessJwt() } }), env);
+  const sm = await r.json(); const open = sm.alerts.filter((a) => !a.resolved_ms);
+  assert.ok(open.length > 0, 'some alert is open'); assert.ok(open.every((a) => typeof a.suggest === 'string' || a.suggest === null));
+  assert.ok(open.some((a) => a.suggest)); assert.ok(sm.alerts.filter((a) => a.resolved_ms).every((a) => !('suggest' in a)));
+  ok('open alerts in /summary and for the deputy carry one line of advice'); }
 
 // one token per repo owner
 { assert.equal(ownerTokenName('other-lab/notes'), 'GITHUB_TOKEN_OTHER_LAB');

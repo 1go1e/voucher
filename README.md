@@ -155,7 +155,8 @@ stateDiagram-v2
 
 - **MCP**（`POST /mcp`）：`issue_voucher`、`voucher_status`、`list_vouchers`、`void_voucher`、`reassign_voucher`、`register_agent`、`set_agent_enabled`、`list_agents`、`usage_report`、`set_deputy`、`deputy_review`、`set_template`、`list_templates`。
 - **REST**：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST /v2/vouchers/<no>/reassign`、`POST/GET /v2/agents`。
-- **唯讀摘要**：`GET /summary`（收單器稽核和最新警報）。輪詢它不算管理端在場，監控腳本請用這個。
+- **唯讀摘要**：`GET /summary`（收單器稽核和最新警報，每個開著的警報附一行建議動作 `suggest`）。輪詢它不算管理端在場，監控腳本請用這個。
+- **範本定時開單**：`set_template` 帶 `schedule`（當地時間、星期），帳本 cron 就會照時間自己開單；上一張沒結束就略過，24 小時最多 10 張，每次都留紀錄給 `deputy_review`。細節見合約第 9 節。
 
 不管是管理端（REST、MCP）還是 agent 端，被拒絕時一律回 `{error, reason}`。`error` 說明要修什麼；`reason` 是給腳本用的固定代碼，例如 `bad_route`、`not_found`、`clock_skew`、`bad_stamp_signature`。
 
@@ -220,6 +221,7 @@ npm test
 | `src/github.js` | 唯讀讀取 GitHub（含重試、限流暫停）與驗收條件檢查 |
 | `src/audit.js` | 帳本稽核（V1–V12）與自動退回 |
 | `src/deputy.js` | 改派、代理、範本 |
+| `src/schedule.js` | 範本定時開單 |
 | `src/http.js`、`src/mcp.js` | REST 與 MCP 路由 |
 | `schema.sql` | D1 資料表 |
 | `LEDGER.md` | agent 端合約（另有 `LEDGER.zh-TW.md`、`LEDGER.ja.md`） |
