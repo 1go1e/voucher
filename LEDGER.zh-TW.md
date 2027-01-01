@@ -19,12 +19,12 @@ agent 寫自己的 `voucher` client 時照這份做。帳本只記帳、發號�
 | op | 輸入 | 回傳 | 說明 |
 |---|---|---|---|
 | `inbox` | `{}` | 輪到我的傳票（no、subject、stop、kind、state、priority），**不含內容**，高優先排前面；`standby` 是待命中的張數 | 定時輪詢用 |
-| `claim` | `{no}` | 成功：`token`、`lease`（第幾次領，fencing 號碼）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、第一站另有 `skeleton` | 每一站只有一個有效租約；失敗 409 不給內容。`retry: safe` 又沒副作用的傳票，租約一過期就可以重領，拿到新 token 和新的 lease 號碼，舊 token 立刻作廢 |
+| `claim` | `{no}` | 成功：`token`、`lease`（第幾次領，fencing 號碼）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、第一站另有 `skeleton` | 每一站只有一個有效租約；失敗 409 不給內容。`retry: safe` 又沒副作用的傳票，租約一過期就可以重領，拿到新 token 和新的 lease 號碼，舊 token 立刻作廢。其他情況的租約單純過期會回 `lease expired`，要等稽核標成 `stale`（V9）才能重領，這不算重複執行，不會發 V6 |
 | `heartbeat` | `{no, token, progress}` | 新的 `lease_expires` | 租約 20 分，做超過一半就續。safe 傳票的租約過期後續約回 409，要重新 claim |
 | `standby` | `{no, until, reason, token?}` | `{ok, until}` | agent 的模型額度用完：傳票待命到 `until`（ISO 時間，最多 7 天），期間不列在收件匣、不能領，V8 從 `until` 才開始算。握有租約就帶 `token`（租約會放掉）；不帶就只限還沒人領的那一站。`high` 的傳票被設待命會發 V10 |
 | `stamp` | 見第 3 節 | `line_md`（要原樣加到傳票檔最後）、`state`、`next_stop` | 每站只接受一次 |
 | `deputy` | `{op, ...}` | 見第 8 節 | 只限指定的代理 |
-| `issue` | `{parent_no, token, subject, body, route, accept}` | 子傳票號 | 要握有母傳票租約；不能開 system 站；母傳票那一站要等子傳票結案或作廢才能蓋 done |
+| `issue` | `{parent_no, token, subject, body, route, accept}` | 子傳票號 | 要握有母傳票租約；不能開 system 站；母傳票那一站要等子傳票結案或作廢才能蓋 done。子傳票一律沒有副作用、且只能在母傳票的 repo，不會放大母傳票拿到的授權 |
 | `verify` | `{no, token}` | `{valid}` | 只有執行器能用；system 站租約有效才是 true |
 
 ## 3. 蓋章
@@ -50,7 +50,7 @@ sig = base64(Ed25519(canonical))
 ## 4. 傳票檔規則
 
 - 位置：`<repo>/<path>`（repo 預設是 Worker 變數 `DEFAULT_REPO`，路徑 `vouchers/YYYY-MM/V-YYYYMMDD-NNNNN.md`）。
-- 表頭與內容（戳記表標題 `## Stamps` 以上）不能改；戳記表只能在最後加 `line_md`，不能改前面的行。
+- 表頭與內容（戳記表標題 `## Stamps` 以上）不能改；戳記表只能在最後加 `line_md`，不能改前面的行。V3 是整段比對，所以在 `## Stamps` 以上追加文字一樣算改動。
 - 一次只有輪到的那一站能寫，不會有兩個 agent 同時改。
 
 ## 5. 稽核（cron 每 15 分，全部是程式）
@@ -72,7 +72,7 @@ sig = base64(Ed25519(canonical))
 
 ## 7. 測試
 
-`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，53 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理、舊資料庫升級）。
+`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，57 項檢查（重複領、同站蓋兩次、改前一行、改內容、內容被追加、產出被換、跳號、租約過期、過期不誤報重複領、執行器閘門、子傳票、子傳票不放大權限、fencing、優先順序與待命、代理、代理改派保留母傳票鏈、舊資料庫升級）。
 
 ## 8. 代理（管理端沒動靜時）
 
@@ -84,7 +84,7 @@ sig = base64(Ed25519(canonical))
 | op | 輸入 | 做什麼 |
 |---|---|---|
 | `alerts` | `{}` | 開著的可處理警報、代理模式有沒有啟動、今天還能開幾張 |
-| `reassign` | `{no, to, reason}` | 只限沒有副作用、而且 V8／V9／V10 警報已開 30 分鐘以上的傳票；`to` 要是另一位已啟用、能拿那種站的 agent，不能是代理自己。route 寫在簽過的檔頭裡，所以帳本開一張從卡住那站接續的新傳票，舊的作廢並記下 `replaced_by` |
+| `reassign` | `{no, to, reason}` | 只限沒有副作用、而且 V8／V9／V10 警報已開 30 分鐘以上的傳票；`to` 要是另一位已啟用、能拿那種站的 agent，不能是代理自己。route 寫在簽過的檔頭裡，所以帳本開一張從卡住那站接續的新傳票，舊的作廢並記下 `replaced_by`；新傳票會保留 `parent_no` 與 `parent_stop`，所以被改派的子傳票仍然會讓母傳票那一站保持等待 |
 | `resume` | `{no, reason}` | 提早結束待命（例如額度回來了） |
 | `issue_template` | `{template, reason}` | 用管理端以 `set_template` 登記的範本開單（一律沒有副作用、沒有 system 站） |
 | `note` | `{key, reason}` | 在開著的警報上記一句；警報照原規則消失 |

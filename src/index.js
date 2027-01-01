@@ -609,9 +609,17 @@ async function agentClaim(env, agent, input, now) {
        AND (lease_token IS NULL OR (lease_expires_ms < ? AND retry='safe' AND side_effects=0))`
   ).bind(token, agent.id, expires, no, v.cur_stop, v.claims, now).run();
   if (r.meta.changes !== 1) {
-    // a second claim while a lease is active: the agent (or a copy of it) is running twice
-    await raise(env, 'V6', agent.vm, no, `${agent.id} claimed ${no} stop ${v.cur_stop} again (a lease is already held)`, now);
-    return [409, { error: 'already claimed', stop: v.cur_stop }];
+    const live = !!v.lease_token && !(v.lease_expires_ms && v.lease_expires_ms < now);
+    if (live || !v.lease_token) {
+      // a lease is active, or the row changed between our read and our write: the work may be running twice
+      await raise(env, 'V6', agent.vm, no, `${agent.id} claimed ${no} stop ${v.cur_stop} again (a lease is already held)`, now);
+      return [409, { error: 'already claimed', stop: v.cur_stop }];
+    }
+    // the previous lease simply ran out. That is V9's business, not a double execution: saying V6 here
+    // would cry "the work ran twice" every time an agent is late, before the cron marks the voucher stale.
+    await logEvent(env, agent.vm, 'claim-refused-expired', no, now, { agent: agent.id, stop: v.cur_stop });
+    return [409, { error: 'lease expired; not re-claimable until the audit marks this voucher stale', stop: v.cur_stop,
+      lease_expires: v.lease_expires_ms ? nowIso(v.lease_expires_ms) : null }];
   }
   await logEvent(env, agent.vm, takeover ? 'claim-fenced' : 'claim', no, now, { agent: agent.id, stop: v.cur_stop, lease: v.claims + 1 });
   const firstClaim = v.last_line === 0 && v.cur_stop === 1 && v.claims === 0;
@@ -755,8 +763,14 @@ async function agentIssueChild(env, agent, input, now) {
   let route;
   try { route = parseRoute(input.route); } catch (e) { return [400, { error: e.message }]; }
   if (route.some((r) => r.kind === 'system')) return [403, { error: 'agents may not issue system stops' }];
+  // A child must never widen what the admin granted to the parent: no side effects, and the parent's repo.
+  // (The old code passed `side_effects` through, and issueVoucher defaults to true, so an agent that held
+  // any lease could issue a side-effecting voucher in any repo it named.)
   try {
-    const r = await issueVoucher(env, agent.id, { ...input, route, parent_no: parent.no, parent_stop: parent.cur_stop, side_effects: input.side_effects }, now);
+    const r = await issueVoucher(env, agent.id, {
+      ...input, route, parent_no: parent.no, parent_stop: parent.cur_stop,
+      side_effects: false, repo: parent.repo,
+    }, now);
     return [200, r];
   } catch (e) { return [400, { error: e.message }]; }
 }
@@ -889,7 +903,8 @@ async function auditVoucher(env, v, now) {
     const m = text.match(/^header_sha256: ([0-9a-f]{64})$/m);
     if (!m || m[1] !== v.header_sha256) problems.push('V3 header_sha256 in the voucher file differs from the ledger');
     const head = beforeStamps(text);
-    if (!head.includes(beforeStamps(v.skeleton).trim())) problems.push('V3 the voucher file header or body was edited');
+    // equality, not "contains": text appended after the body is still a change (LEDGER.md section 4)
+    if (head.trim() !== beforeStamps(v.skeleton).trim()) problems.push('V3 the voucher file header or body was edited');
     const rows = text.split('\n').filter((l) => /^\| [0-9]+ \| [0-9]+ \|/.test(l));
     const want = stamps.map((s) => s.line_md);
     if (rows.length !== want.length || rows.some((r, i) => r !== want[i])) {
@@ -1076,8 +1091,11 @@ async function agentDeputy(env, agent, input, now) {
     const note = `(Deputy reassignment: continues ${no} from stop ${v.cur_stop}; ${cur.agent} -> ${to}. Reason: ${reason})`;
     let nv;
     try {
+      // keep the lineage: a reassigned child stays a child of the same parent stop, otherwise the
+      // parent's "no open children" gate silently opens while the replacement is still running
       nv = await issueVoucher(env, by, { subject: v.subject, body: `${note}\n\n${v.body}`, route: rest, accept, side_effects: false,
-        retry: v.retry, notify: !!v.notify, priority: v.priority, repo: v.repo }, now);
+        retry: v.retry, notify: !!v.notify, priority: v.priority, repo: v.repo,
+        parent_no: v.parent_no || null, parent_stop: v.parent_stop || null }, now);
     } catch (e) { return [400, { error: e.message }]; }
     const r = await env.DB.prepare(
       "UPDATE vouchers SET state='void', lease_token=NULL, lease_agent=NULL, closed_ms=?, audit=? WHERE no=? AND state IN ('open','stale') AND cur_stop=? AND claims=?"

@@ -19,12 +19,12 @@ Follow this when an agent writes its own `voucher` client. The ledger only keeps
 | op | input | returns | notes |
 |---|---|---|---|
 | `inbox` | `{}` | vouchers waiting on me (no, subject, stop, kind, state, priority), **without the body**, high priority first; `standby` counts the ones on standby | for periodic polling |
-| `claim` | `{no}` | on success: `token`, `lease` (which claim this is, the fencing number), `body`, `accept`, `prev_hash`, `next_line`, `repo`, `path`, plus `skeleton` at the first stop | one valid lease per stop; a failed claim gets 409 and no body. For a `retry: safe` voucher with no side effects, an expired lease can be claimed again, which returns a new token and a new lease number and voids the old token at once |
+| `claim` | `{no}` | on success: `token`, `lease` (which claim this is, the fencing number), `body`, `accept`, `prev_hash`, `next_line`, `repo`, `path`, plus `skeleton` at the first stop | one valid lease per stop; a failed claim gets 409 and no body. For a `retry: safe` voucher with no side effects, an expired lease can be claimed again, which returns a new token and a new lease number and voids the old token at once. A lease that simply ran out on any other voucher answers `lease expired` and stays unclaimable until the audit marks it `stale` (V9); that is not a double claim and does not raise V6 |
 | `heartbeat` | `{no, token, progress}` | new `lease_expires` | leases last 20 minutes; renew past the halfway mark. Once a safe voucher's lease has expired, a heartbeat gets 409 and you must claim again |
 | `standby` | `{no, until, reason, token?}` | `{ok, until}` | the agent's model quota is used up: the voucher waits until `until` (an ISO time, at most 7 days ahead), leaves the inbox, cannot be claimed, and V8 starts counting only from `until`. Send `token` if you hold the lease (it is released); without it the stop must be unleased. A `high` voucher on standby raises V10 |
 | `stamp` | see section 3 | `line_md` (append it verbatim to the voucher file), `state`, `next_stop` | accepted once per stop |
 | `deputy` | `{op, ...}` | see section 8 | the named deputy only |
-| `issue` | `{parent_no, token, subject, body, route, accept}` | child voucher number | requires the parent voucher's lease; cannot open a system stop; the parent's stop cannot be stamped done until the child is closed or voided |
+| `issue` | `{parent_no, token, subject, body, route, accept}` | child voucher number | requires the parent voucher's lease; cannot open a system stop; the parent's stop cannot be stamped done until the child is closed or voided. A child is always issued without side effects and in the parent's repo, so it can never widen what the admin granted the parent |
 | `verify` | `{no, token}` | `{valid}` | executors only; true only for a valid lease on a system stop |
 
 ## 3. Stamping
@@ -50,7 +50,7 @@ sig = base64(Ed25519(canonical))
 ## 4. Voucher file rules
 
 - Location: `<repo>/<path>` (repo defaults to the Worker variable `DEFAULT_REPO`; path is `vouchers/YYYY-MM/V-YYYYMMDD-NNNNN.md`).
-- The header and body (everything above the stamp table heading `## Stamps`) must not change. The stamp table only grows by appending `line_md` at the end; earlier lines must not change.
+- The header and body (everything above the stamp table heading `## Stamps`) must not change. The stamp table only grows by appending `line_md` at the end; earlier lines must not change. V3 compares the whole header and body, so adding text above `## Stamps` is a change too.
 - Only the stop whose turn it is may write, so two agents never edit the file at once.
 
 ## 5. Audit (cron every 15 minutes, all code)
@@ -72,7 +72,7 @@ Other alerts: V0 closed (notify), V6 duplicate claim or stamping without a lease
 
 ## 7. Tests
 
-`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 53 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy, upgrading an older database).
+`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 57 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, text appended to the body, swapped outputs, skipped numbers, expired leases, an expired lease that is not a double claim, the executor gate, child vouchers, an agent child that cannot widen its parent, fencing, priority and standby, the deputy, a deputy reassignment that keeps the parent link, upgrading an older database).
 
 ## 8. Deputy (when the admin side is quiet)
 
@@ -84,7 +84,7 @@ If the admin side stops (for example, its model hits a usage limit), nobody acts
 | op | input | what it does |
 |---|---|---|
 | `alerts` | `{}` | open actionable alerts, whether deputy mode is on, how many vouchers it may still create today |
-| `reassign` | `{no, to, reason}` | only a voucher without side effects whose V8/V9/V10 alert is at least 30 minutes old; `to` must be another enabled agent that may hold that stop kind, not the deputy itself. The route is part of the signed header, so the ledger issues a new voucher that continues from the stuck stop and voids the old one with `replaced_by` |
+| `reassign` | `{no, to, reason}` | only a voucher without side effects whose V8/V9/V10 alert is at least 30 minutes old; `to` must be another enabled agent that may hold that stop kind, not the deputy itself. The route is part of the signed header, so the ledger issues a new voucher that continues from the stuck stop and voids the old one with `replaced_by`; the new voucher keeps `parent_no` and `parent_stop`, so a reassigned child still keeps its parent's stop open |
 | `resume` | `{no, reason}` | ends a standby early (for example, when the quota is back) |
 | `issue_template` | `{template, reason}` | issues a voucher from a template the admin side registered with `set_template` (never with side effects or system stops) |
 | `note` | `{key, reason}` | records a note on an open alert; alerts still clear by their own rules |

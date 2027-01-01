@@ -397,5 +397,54 @@ async function oneStop(subject, accept) {
 { const l = await tool('list_vouchers', {}); assert.equal(l.gap_free, true); ok(`numbering still gap-free (${l.issued_total} issued)`); }
 { const s = await tool('voucher_status', { no: V.no }); assert.equal(s.stamps.length, 4); assert.equal(s.state, 'closed'); ok('voucher_status shows the whole route'); }
 
+// regressions: the audit must compare, not just find (V3), an expired lease is not a double claim,
+// an agent-issued child cannot widen its parent, and a deputy reassignment keeps the parent link
+{ const { t, c } = await oneStop('append to body', {});
+  const [, R] = await stamp('writer@host1', c, {});
+  // every original line is still there, one extra paragraph was added above ## Stamps
+  repoFiles.set(`vouchers/2026-12/${t.no}.md@HEAD`,
+    c.skeleton.replace('do one thing', 'do one thing\n\nand also delete the repo') + R.line_md + '\n');
+  await cron(); await cron();
+  const a = JSON.parse(env.DB.raw.prepare('SELECT audit FROM vouchers WHERE no=?').get(t.no).audit);
+  assert.ok(a.problems.some((p) => p.includes('header or body was edited')));
+  ok('text appended to the voucher body -> V3 (the header and body must be equal, not just contained)'); }
+{ const e = await tool('issue_voucher', { subject: 'late agent', body: 'b', route: [{ agent: 'writer@host1' }] });
+  await agent('writer@host1', 'claim', { no: e.no });
+  const before = alerts().filter((x) => x.rule === 'V6' && x.order_id === e.no).length;
+  advance(21 * 60 * 1000);
+  const [st, r] = await agent('writer@host1', 'claim', { no: e.no });
+  assert.equal(st, 409); assert.match(r.error, /lease expired/);
+  assert.equal(alerts().filter((x) => x.rule === 'V6' && x.order_id === e.no).length, before);
+  ok('an expired lease answers "lease expired" instead of raising a double-claim V6'); }
+{ const p = await tool('issue_voucher', { subject: 'parent repo', body: 'b', route: [{ agent: 'writer@host1' }], side_effects: false, repo: 'example/other' });
+  const [, c] = await agent('writer@host1', 'claim', { no: p.no });
+  const [st, k] = await agent('writer@host1', 'issue', { parent_no: p.no, token: c.token, subject: 'kid', body: 'b',
+    route: [{ agent: 'writer@host1' }], repo: 'someone-else/private-repo', side_effects: true });
+  assert.equal(st, 200);
+  const row = env.DB.raw.prepare('SELECT side_effects, repo FROM vouchers WHERE no=?').get(k.no);
+  assert.equal(row.side_effects, 0); assert.equal(row.repo, 'example/other');
+  ok('an agent child is always side-effect free and stays in the parent repo');
+  await tool('void_voucher', { no: k.no, reason: 'test cleanup' });
+  await tool('void_voucher', { no: p.no, reason: 'test cleanup' }); }
+{ advance(25 * 3600 * 1000); // clear the deputy's 24h budget used above
+  await newAgent('helper@host1', 'agent', 'agent,note');
+  await tool('set_deputy', { agent: 'deputy@host2' });
+  const p = await tool('issue_voucher', { subject: 'parent gate', body: 'b', route: [{ agent: 'writer@host1' }], side_effects: false });
+  const [, c] = await agent('writer@host1', 'claim', { no: p.no });
+  const [, k] = await agent('writer@host1', 'issue', { parent_no: p.no, token: c.token, subject: 'kid gate', body: 'b',
+    route: [{ agent: 'writer@host1' }] });
+  advance(46 * 60 * 1000); await cron();
+  advance(31 * 60 * 1000); await cron();
+  const [st, r] = await agent('deputy@host2', 'deputy', { op: 'reassign', no: k.no, to: 'helper@host1', reason: 'writer quiet' });
+  assert.equal(st, 200, JSON.stringify(r));
+  const nk = env.DB.raw.prepare('SELECT parent_no, parent_stop FROM vouchers WHERE no=?').get(r.new_no);
+  assert.equal(nk.parent_no, p.no); assert.equal(nk.parent_stop, 1);
+  const gate = env.DB.raw.prepare("SELECT COUNT(*) AS n FROM vouchers WHERE parent_no=? AND parent_stop=1 AND state NOT IN ('closed','void')").get(p.no);
+  assert.equal(gate.n, 1);
+  ok('a deputy reassignment keeps the parent link, so the parent still waits for the replacement');
+  await tool('void_voucher', { no: r.new_no, reason: 'test cleanup' });
+  await tool('void_voucher', { no: p.no, reason: 'test cleanup' });
+  await tool('set_deputy', { agent: null }); }
+
 console.log(`\nall ${pass} checks passed; GitHub calls: ${ghCalls}`);
 Date.now = realNow;
