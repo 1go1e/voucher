@@ -53,9 +53,9 @@ export function renderSkeleton(h, body) {
     `voucher: ${h.no}`,
     `seq: ${h.seq}`,
     `issued: ${h.issued}`,
-    `by: ${h.by}`,
+    `by: ${JSON.stringify(h.by)}`,
     `subject: ${JSON.stringify(h.subject)}`,
-    `parent: ${h.parent || '-'}`,
+    `parent: ${h.parent || 'null'}`, // front matter must stay valid YAML (GitHub parses it); a bare - would start a list
     `side_effects: ${h.side_effects ? 'yes' : 'no'}`,
     `retry: ${h.retry}`,
     `priority: ${h.priority}`,

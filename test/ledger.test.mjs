@@ -168,6 +168,11 @@ const [SEFX1, SEFX2, SAFE3] = others.map((o) => o.no);
 
 const [cs, C1] = await agent('writer@host1', 'claim', { no: V.no });
 assert.equal(cs, 200); assert.ok(C1.token && C1.body.includes('300') && C1.skeleton.includes(V.no)); ok('claim returns body, token, skeleton');
+{ // the front matter must stay valid YAML, because GitHub renders it: no bare "-" value, strings quoted
+  const fm = C1.skeleton.split('\n---\n')[0].split('\n').slice(1);
+  assert.ok(fm.includes('parent: null')); assert.ok(fm.some((l) => /^by: "claude:/.test(l)));
+  assert.ok(!fm.some((l) => /^[a-z_0-9]+: -\s*$/.test(l)), 'no key with a bare - value');
+  ok('skeleton front matter is plain YAML'); }
 { const [st, r] = await agent('writer@host1', 'claim', { no: V.no }); assert.equal(st, 409); assert.equal(r.body, undefined); assert.ok(openAlert('V6', V.no)); ok('second claim refused + V6 alert'); }
 { const [st] = await agent('writer@host1', 'heartbeat', { no: V.no, token: 'x' }); assert.equal(st, 409);
   const [s2] = await agent('writer@host1', 'heartbeat', { no: V.no, token: C1.token, progress: 'found 120 papers' }); assert.equal(s2, 200); ok('heartbeat needs the token'); }
