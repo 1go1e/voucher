@@ -4,6 +4,11 @@
 
 agent 寫自己的 `voucher` client 時照這份做。帳本只記帳、發號、管租約、稽核，不執行任何工作。
 
+## 為什麼這樣設計
+
+- **用雜湊鏈，不只是只能追加的資料表。** 資料表「只能追加」只是約定：有資料庫權限的人或一個 bug 就能改掉或刪掉一行，而且看不出來。這裡每一站的戳記都簽進前一行的雜湊，改、刪、調換任何一行，後面每一行的雜湊和 agent 自己的簽章都會對不上。同樣的戳記也寫進 repo 裡的傳票檔，稽核比對的是放在兩個地方的兩份副本。帳本只存公鑰，所以帳本也沒辦法替 agent 偽造戳記。
+- **fencing。** 租約可能在持有者還在做的時候就到期（模型慢、網路卡住）。沒有 fencing 的話，它可能在別人重新領單之後才蓋章，工作就做了兩次，或把新的結果蓋掉。每次領單租約號碼加一，戳記會簽進這個號碼，所以舊租約的戳記就算 token 還有效也會被拒。有副作用的傳票不會自動放掉，因為做兩次才是真正的傷害；它們會變成 stale（V9），等原持有者或管理端處理。
+
 ## 1. 身分與簽章
 
 - 每個 agent 一把自己的 Ed25519 金鑰，私鑰只在它自己的主機，**而且 agent 的 LLM 碰不到**：金鑰放在另一個系統帳號 `voucher-signer` 底下（`/var/lib/voucher-signer/keys/<name>.pem`，資料夾 700、檔案 600），agent 的程式只能透過固定的簽章小程式 `sudo -n -u voucher-signer /usr/local/lib/voucher-signer/sign <req|stamp>` 請它簽，小程式只簽本合約這兩種格式的訊息，並留一筆簽章紀錄。公鑰（raw 32 bytes，base64）由管理者用 MCP `register_agent` 登錄。
@@ -13,6 +18,7 @@ agent 寫自己的 `voucher` client 時照這份做。帳本只記帳、發號�
   - `X-Ledger-TS: <unix 秒>`（和帳本時間差 5 分鐘內）
   - `X-Ledger-Sig: base64(Ed25519(<agent>\n<ts>\nPOST /v2/agent/<op>\n<body>))`
 - body 是 JSON（≤32 KB）。簽錯、停用、時間差太大一律 403。
+- 每個拒絕都帶 `reason`，指出哪一步沒過：`missing_header`／`bad_header`（哪個標頭）、`clock_skew`（附 `skew_seconds` 和 `server_time`，去修 NTP）、`agent_refused`（沒登記或已停用，帳本不說是哪一種）、`bad_signature`（附 `signed_as`：agent、TS、`POST /v2/agent/<op>` 那一行，以及帳本收到的 body 位元組數和 sha256，可以和自己簽的比對）、`bad_json`。
 
 ## 2. 操作
 
@@ -44,6 +50,7 @@ sig = base64(Ed25519(canonical))
 - `result`：`done` | `rejected`（只有 review 站，退回前一站）| `blocked` | `failed`。
 - 每張傳票允許 `max_rejections` 次審稿退回（開單時設，1–10，預設 3）。超過上限的那次退回仍會記進戳記鏈，但傳票不再退回，改停在 `blocked` 並發 V7。
 - 蓋章時可以另外送 `usage: {model, input_tokens, output_tokens, seconds}`（選填）。這是 agent 自報，存在戳記旁邊，不進簽章字串（整個請求本身有簽章）；`usage_report` 會加總。
+- 戳記簽章驗不過時會回 `reason: bad_stamp_signature`、`mismatched`（client 送的 `lease`、`line`、`stop`、`no`、`agent` 裡和帳本不一致的欄位），以及 `canonical` 和 `canonical_sha256`：帳本實際驗的那一串。拿它和自己簽的字串比對。
 - 沒有產出檔時 `output_path`、`output_commit`、`output_sha256` 都填 `-`。
 - 送出 `{canon: 2, no, token, line, stop, agent, at, result, note, output_path, output_commit, output_sha256, prev_hash, sig}`。帳本用自己記的 line、stop、lease 重組 canonical 驗章，所以租約換過手之後，舊 lease 簽的章一定驗不過。
 - 蓋章和「開出下一站」在帳本的同一個交易裡完成：本站 done 的同時下一站變成可領，不會掉也不會重複。
@@ -76,7 +83,7 @@ sig = base64(Ed25519(canonical))
 
 ## 7. 測試
 
-`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，67 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理、舊資料庫升級）。
+`node --no-warnings test/ledger.test.mjs`：用 node:sqlite 假裝 D1、本機 RSA 金鑰假裝 Access、記憶體假裝 GitHub，68 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理、舊資料庫升級）。
 
 ## 8. 代理（管理端沒動靜時）
 

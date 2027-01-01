@@ -71,11 +71,13 @@ agent 的私鑰不要讓 agent 的 LLM 讀得到。建議做法見 `LEDGER.zh-TW
 
 ## 測試
 
+**需要 Node 22 以上**（用內建的 `node:sqlite`），不用另外裝套件。
+
 ```
 node --no-warnings test/ledger.test.mjs
 ```
 
-用 `node:sqlite` 假裝 D1、本機金鑰假裝 Access、記憶體假裝 GitHub，67 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理）。需要 Node 22 以上。
+用 `node:sqlite` 假裝 D1、本機金鑰假裝 Access、記憶體假裝 GitHub，68 項檢查（重複領、同站蓋兩次、改前一行、改內容、產出被換、跳號、租約過期、執行器閘門、子傳票、fencing、優先順序與待命、代理）。
 
 ## 目錄
 

@@ -555,19 +555,33 @@ async function logEvent(env, vm, kind, no, now, detail) {
 }
 
 // ---------------------------------------------------------------- agent requests (Ed25519, no Access)
+// Returns { row } or { fail: {...} }. A refusal names the step that failed, so an agent can fix its own
+// client; it never says whether an agent id exists, and it carries nothing secret.
 async function agentAuth(req, env, body) {
   const agent = (req.headers.get('X-Ledger-Agent') || '').toLowerCase();
   const ts = req.headers.get('X-Ledger-TS') || '';
   const sig = req.headers.get('X-Ledger-Sig') || '';
-  if (!AGENT_RE.test(agent) || !/^[0-9]{10}$/.test(ts) || !sig) return null;
-  if (Math.abs(Date.now() - Number(ts) * 1000) > LEDGER_SKEW_MS) return null;
+  const fail = (reason, error, extra) => ({ fail: { error, reason, ...(extra || {}) } });
+  const missing = [['X-Ledger-Agent', agent], ['X-Ledger-TS', ts], ['X-Ledger-Sig', sig]].filter(([, x]) => !x).map(([h]) => h);
+  if (missing.length) return fail('missing_header', `missing header: ${missing.join(', ')}`);
+  if (!AGENT_RE.test(agent)) return fail('bad_header', 'X-Ledger-Agent must be name@host in lower case, with a host this ledger serves');
+  if (!/^[0-9]{10}$/.test(ts)) return fail('bad_header', 'X-Ledger-TS must be Unix time in whole seconds (10 digits)');
+  const server_time = Math.floor(Date.now() / 1000);
+  const skew = Number(ts) - server_time;
+  if (Math.abs(skew) * 1000 > LEDGER_SKEW_MS) {
+    return fail('clock_skew', `X-Ledger-TS is ${Math.abs(skew)} s ${skew > 0 ? 'ahead of' : 'behind'} the ledger clock (limit ${LEDGER_SKEW_MS / 1000} s); check NTP`, { server_time, skew_seconds: skew });
+  }
   const row = await env.DB.prepare('SELECT id, vm, role, pubkey, kinds, enabled FROM agents WHERE id=?').bind(agent).first();
-  if (!row || !row.enabled) return null;
+  if (!row || !row.enabled) return fail('agent_refused', 'agent is not registered or is disabled');
   const url = new URL(req.url);
   const msg = `${agent}\n${ts}\n${req.method} ${url.pathname}\n${body}`;
-  if (!(await verifyEd25519(row.pubkey, msg, sig))) return null;
+  if (!(await verifyEd25519(row.pubkey, msg, sig))) {
+    return fail('bad_signature', 'X-Ledger-Sig does not verify; the signed string is agent, TS, "METHOD path" and the exact body bytes, joined by \\n', {
+      signed_as: { agent, ts, line3: `${req.method} ${url.pathname}`, body_bytes: new TextEncoder().encode(body).length, body_sha256: await sha256hex(body) },
+    });
+  }
   await env.DB.prepare('UPDATE agents SET last_seen_ms=? WHERE id=?').bind(Date.now(), agent).run();
-  return row;
+  return { row };
 }
 
 function currentStop(v) {
@@ -725,7 +739,17 @@ async function agentStamp(env, agent, input, now) {
   }
   if (st.prev_hash !== v.last_hash) return [409, { error: 'prev_hash does not match the last stamp', expected: v.last_hash }];
   const canonical = stampCanonical(st);
-  if (!(await verifyEd25519(agent.pubkey, canonical, String(input.sig || '')))) return [400, { error: 'bad stamp signature' }];
+  if (!(await verifyEd25519(agent.pubkey, canonical, String(input.sig || '')))) {
+    // The ledger fills lease, line, stop, no and agent from its own state; name any the client got wrong,
+    // and return the exact string it verified so the client can diff its own canonical JSON.
+    const mismatched = [['lease', st.lease], ['line', st.line], ['stop', st.stop], ['no', st.no], ['agent', st.agent]]
+      .filter(([k, want]) => input[k] != null && String(input[k]) !== String(want)).map(([k, want]) => ({ field: k, sent: input[k], ledger: want }));
+    return [400, {
+      error: mismatched.length ? `bad stamp signature: ${mismatched.map((m) => m.field).join(', ')} differ from the ledger` : 'bad stamp signature: sign exactly the canonical string below (keys sorted, no spaces, note as note_sha256)',
+      reason: 'bad_stamp_signature', mismatched, canonical, canonical_sha256: await sha256hex(canonical),
+      sig: /^[A-Za-z0-9+/=_-]{80,100}$/.test(String(input.sig || '')) ? 'present' : 'missing or not base64 Ed25519 (64 bytes)',
+    }];
+  }
   if (st.result === 'done') {
     const kids = await env.DB.prepare(
       "SELECT COUNT(*) AS n FROM vouchers WHERE parent_no=? AND parent_stop=? AND state NOT IN ('closed','void')"
@@ -1271,10 +1295,11 @@ async function ledgerRoute(req, env, url) {
     if (len > MAX_BODY) return json({ error: 'too large' }, 413);
     const body = await req.text();
     if (body.length > MAX_BODY) return json({ error: 'too large' }, 413);
-    const agent = await agentAuth(req, env, body);
-    if (!agent) return json({ error: 'forbidden' }, 403);
+    const auth = await agentAuth(req, env, body);
+    if (auth.fail) return json(auth.fail, 403);
+    const agent = auth.row;
     let input = {};
-    try { input = body ? JSON.parse(body) : {}; } catch { return json({ error: 'bad json' }, 400); }
+    try { input = body ? JSON.parse(body) : {}; } catch (e) { return json({ error: `bad json: ${String(e.message || e).slice(0, 160)}`, reason: 'bad_json' }, 400); }
     const op = p.slice('/v2/agent/'.length);
     let r;
     if (op === 'inbox') r = [200, await agentInbox(env, agent, now)];
@@ -1384,7 +1409,7 @@ async function mcpHandle(req, env, email, now) {
     const fail = (code, message) => ({ jsonrpc: '2.0', id: m.id, error: { code, message } });
     if (m.method === 'initialize') {
       return reply({ protocolVersion: m.params?.protocolVersion || '2025-06-18', capabilities: { tools: {} },
-        serverInfo: { name: LEDGER_NAME, version: '2.4.0' },
+        serverInfo: { name: LEDGER_NAME, version: '2.4.1' },
         instructions: 'Voucher ledger: issue, inspect and void vouchers, register agent public keys. It only keeps records and never runs any work.' });
     }
     if (m.method === 'ping') return reply({});

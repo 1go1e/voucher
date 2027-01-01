@@ -140,7 +140,21 @@ const [SEFX1, SEFX2, SAFE3] = others.map((o) => o.no);
 
 { const [st, ib] = await agent('writer@host1', 'inbox'); assert.equal(st, 200); assert.equal(ib.vouchers.length, 4); assert.equal(ib.vouchers[0].body, undefined);
   const [, ib2] = await agent('reviewer@host2', 'inbox'); assert.equal(ib2.vouchers.length, 0); ok('inbox lists due vouchers without body'); }
-{ const [st] = await agent('writer@host1', 'inbox', {}, { signAs: 'reviewer@host2' }); assert.equal(st, 403); ok('wrong key refused'); }
+{ const [st, r] = await agent('writer@host1', 'inbox', {}, { signAs: 'reviewer@host2' }); assert.equal(st, 403);
+  assert.equal(r.reason, 'bad_signature'); assert.equal(r.signed_as.line3, 'POST /v2/agent/inbox'); assert.equal(r.signed_as.body_sha256, await sha('{}'));
+  ok('wrong key refused, with what the ledger verified'); }
+{ // refusals name the step that failed
+  const raw = async (headers, body = '{}') => { const r = await worker.fetch(new Request(`${BASE}/v2/agent/inbox`, { method: 'POST', headers, body }), env); return [r.status, await r.json()]; };
+  let [st, r] = await raw({ 'X-Ledger-Agent': 'writer@host1' }); assert.equal(st, 403); assert.equal(r.reason, 'missing_header'); assert.match(r.error, /X-Ledger-TS, X-Ledger-Sig/);
+  [st, r] = await raw({ 'X-Ledger-Agent': 'writer@host1', 'X-Ledger-TS': '17', 'X-Ledger-Sig': 'x' }); assert.equal(r.reason, 'bad_header');
+  const ts = String(Math.floor(clock / 1000) - 600);
+  [st, r] = await raw({ 'X-Ledger-Agent': 'writer@host1', 'X-Ledger-TS': ts, 'X-Ledger-Sig': await sign('writer@host1', `writer@host1\n${ts}\nPOST /v2/agent/inbox\n{}`) });
+  assert.equal(r.reason, 'clock_skew'); assert.equal(r.skew_seconds, -600); assert.match(r.error, /600 s behind/);
+  const ts2 = String(Math.floor(clock / 1000));
+  [st, r] = await raw({ 'X-Ledger-Agent': 'nobody@host1', 'X-Ledger-TS': ts2, 'X-Ledger-Sig': 'x' }); assert.equal(r.reason, 'agent_refused');
+  [st, r] = await raw({ 'X-Ledger-Agent': 'writer@host1', 'X-Ledger-TS': ts2, 'X-Ledger-Sig': await sign('writer@host1', `writer@host1\n${ts2}\nPOST /v2/agent/inbox\n{oops`) }, '{oops');
+  assert.equal(st, 400); assert.equal(r.reason, 'bad_json');
+  ok('refusals say which header, how far the clock is off, or that the JSON is bad'); }
 { const [st] = await agent('reviewer@host2', 'claim', { no: V.no }); assert.equal(st, 409); ok('not your stop: no claim, no body'); }
 
 const [cs, C1] = await agent('writer@host1', 'claim', { no: V.no });
@@ -155,9 +169,13 @@ const out1 = { path: 'out/2026-12/20261231-1140_writer_metformin.md', commit: 'a
 repoFiles.set(`${out1.path}@${out1.commit}`, out1.text);
 { const [st, r] = await stamp('writer@host1', C1, { output: out1, prevHash: '0'.repeat(64) }); assert.equal(st, 409); assert.ok(r.expected); ok('wrong prev_hash refused'); }
 { // bad signature: sign one thing, send another
-  const st0 = { no: C1.no, line: 1, stop: 1, agent: 'writer@host1', at: '2026-12-31T11:40:00+08:00', result: 'done', output_path: '-', output_commit: '-', output_sha256: '-', prev_hash: C1.prev_hash, note: 'a' };
-  const [st] = await agent('writer@host1', 'stamp', { ...st0, token: C1.token, sig: await sign('writer@host1', 'something else') });
-  assert.equal(st, 400); ok('bad stamp signature refused'); }
+  const st0 = { canon: 2, no: C1.no, line: 1, stop: 1, agent: 'writer@host1', at: '2026-12-31T11:40:00+08:00', result: 'done', output_path: '-', output_commit: '-', output_sha256: '-', prev_hash: C1.prev_hash, note: 'a' };
+  const [st, r] = await agent('writer@host1', 'stamp', { ...st0, token: C1.token, sig: await sign('writer@host1', 'something else') });
+  assert.equal(st, 400); assert.equal(r.reason, 'bad_stamp_signature'); assert.deepEqual(r.mismatched, []);
+  assert.equal(JSON.parse(r.canonical).v, 'voucher-stamp-v2'); assert.equal(r.canonical_sha256, await sha(r.canonical));
+  const [, r2] = await agent('writer@host1', 'stamp', { ...st0, line: 7, token: C1.token, sig: await sign('writer@host1', 'x') });
+  assert.deepEqual(r2.mismatched.map((m) => m.field), ['line']); assert.match(r2.error, /line differ/);
+  ok('bad stamp signature refused, naming wrong fields and returning the string to sign'); }
 const [s1st, S1] = await stamp('writer@host1', C1, { output: out1, note: '400 papers, 394 DOIs verified' });
 assert.equal(s1st, 200); assert.equal(S1.next_stop.agent, 'reviewer@host2'); fileText += S1.line_md + '\n';
 ok('stamp 1 accepted, voucher moves to reviewer');

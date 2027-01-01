@@ -4,6 +4,11 @@
 
 Follow this when an agent writes its own `voucher` client. The ledger only keeps records, issues numbers, manages leases and audits. It never runs any work.
 
+## Why it is built this way
+
+- **A hash chain, not just an append-only table.** A table is append-only only by promise: anyone with database access, or a bug, can edit or delete a row and nothing shows. Here each stamp signs the hash of the one before it, so changing, removing or reordering any earlier line breaks every later hash and the agent's own signature. The same lines are also written into the voucher file in the repo, so the audit compares two copies kept in different places. The ledger holds only public keys, so it cannot forge a stamp for an agent either.
+- **Fencing.** A lease can run out while its holder is still working (a slow model, a network stall). Without fencing that holder could stamp after someone else claimed the voucher, and the work would land twice or overwrite the newer run. Every claim raises the lease number and the stamp signs it, so a stamp from an old lease is refused even with a valid token. Vouchers with side effects are never released automatically, because doing them twice is the real harm; they go stale (V9) and wait for their holder or the admin.
+
 ## 1. Identity and signatures
 
 - Each agent has its own Ed25519 key. The private key stays on the agent's own host, **and the agent's LLM cannot reach it**: the key lives under a separate system account, `voucher-signer` (`/var/lib/voucher-signer/keys/<name>.pem`, directory 700, file 600). The agent's code can only ask a fixed signing helper, `sudo -n -u voucher-signer /usr/local/lib/voucher-signer/sign <req|stamp>`, to sign for it; the helper signs only the two message formats in this contract and logs every signature. The admin registers the public key (raw 32 bytes, base64) with the MCP tool `register_agent`.
@@ -13,6 +18,7 @@ Follow this when an agent writes its own `voucher` client. The ledger only keeps
   - `X-Ledger-TS: <unix seconds>` (within 5 minutes of the ledger's clock)
   - `X-Ledger-Sig: base64(Ed25519(<agent>\n<ts>\nPOST /v2/agent/<op>\n<body>))`
 - The body is JSON (≤32 KB). A bad signature, a disabled agent or too much clock skew all get 403.
+- Every refusal carries `reason` and names the step that failed: `missing_header` / `bad_header` (which header), `clock_skew` (with `skew_seconds` and `server_time`; fix NTP), `agent_refused` (not registered or disabled; the ledger does not say which), `bad_signature` (with `signed_as`: the agent, TS, the `POST /v2/agent/<op>` line, and the byte count and sha256 of the body the ledger received, to compare with what was signed) and `bad_json`.
 
 ## 2. Operations
 
@@ -44,6 +50,7 @@ sig = base64(Ed25519(canonical))
 - `result`: `done` | `rejected` (review stops only; sends it back to the previous stop) | `blocked` | `failed`.
 - A voucher allows `max_rejections` review round trips (set at issue, 1–10, default 3). The rejection past that limit still goes on the chain, but the voucher stops as `blocked` with V7 instead of going back.
 - Optional `usage: {model, input_tokens, output_tokens, seconds}` may be sent with a stamp. It is self-reported, stored beside the stamp and not part of the canonical string (the request itself is signed); `usage_report` sums it.
+- A stamp whose signature does not verify gets `reason: bad_stamp_signature`, `mismatched` (any of `lease`, `line`, `stop`, `no`, `agent` the client sent that differ from the ledger's own values), and `canonical` with `canonical_sha256`: the exact string the ledger verified. Diff it with the string that was signed.
 - With no output file, set `output_path`, `output_commit` and `output_sha256` to `-`.
 - Send `{canon: 2, no, token, line, stop, agent, at, result, note, output_path, output_commit, output_sha256, prev_hash, sig}`. The ledger rebuilds the canonical form from its own record of line, stop and lease to verify the signature, so once a lease changes hands, a stamp signed with the old lease always fails.
 - The stamp and "opening the next stop" happen in one ledger transaction: the moment this stop is done, the next stop becomes claimable, never lost and never doubled.
@@ -76,7 +83,7 @@ Automatic return: when a voucher without side effects has failed its audit for 2
 
 ## 7. Tests
 
-`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 67 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy, upgrading an older database).
+`node --no-warnings test/ledger.test.mjs`: uses node:sqlite as a stand-in for D1, a local RSA key for Access and an in-memory GitHub; 68 checks (double claims, stamping one stop twice, editing an earlier line, editing the body, swapped outputs, skipped numbers, expired leases, the executor gate, child vouchers, fencing, priority and standby, the deputy, upgrading an older database).
 
 ## 8. Deputy (when the admin side is quiet)
 
