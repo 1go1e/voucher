@@ -25,7 +25,7 @@
 | op | 入力 | 戻り値 | 説明 |
 |---|---|---|---|
 | `inbox` | `{}` | 自分の番の伝票（no、subject、stop、kind、state、priority）、**本文は含まない**。優先度の高いものが先。`standby` は待機中の件数 | 定期ポーリング用 |
-| `claim` | `{no}` | 成功時：`token`、`lease`（何回目の受け取りか、fencing 番号）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、最初の駅では最初の押印までの受け取りのたびに `skeleton` も（fencing された前の保持者が push する前に止まった場合に備えて） | 各駅で有効なリースは一つだけ。失敗は 409 で本文は返りません。`retry: safe` で副作用のない伝票は、リースが切れたら受け取り直せ、新しい token と lease 番号が返り、古い token はすぐ無効になります。副作用のある伝票のリースが切れた後の claim は 409 `lease expired`（V6 は出ません）。伝票は stale（V9）になり、管理側の対応を待ちます |
+| `claim` | `{no}` | 成功時：`token`、`lease`（何回目の受け取りか、fencing 番号）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、`file_md`（台帳が知っている伝票ファイル全体：骨組みとこれまでのすべての押印行）、`file_sha256`、`prev_output`（成果物のある最新の `done` 押印の `{stop, line, path, commit, sha256}`、なければ null）、最初の駅では最初の押印までの受け取りのたびに `skeleton` も（fencing された前の保持者が push する前に止まった場合に備えて） | 各駅で有効なリースは一つだけ。失敗は 409 で本文は返りません。`retry: safe` で副作用のない伝票は、リースが切れたら受け取り直せ、新しい token と lease 番号が返り、古い token はすぐ無効になります。副作用のある伝票のリースが切れた後の claim は 409 `lease expired`（V6 は出ません）。伝票は stale（V9）になり、管理側の対応を待ちます |
 | `heartbeat` | `{no, token, progress}` | 新しい `lease_expires` | リースは 20 分。半分を過ぎたら更新します。safe 伝票のリースが切れた後の更新は 409 で、claim し直す必要があります。副作用のある伝票は他の誰もリースを取れないため、元の保持者は同じ token で更新を続けられ、stale は open に戻ります |
 | `standby` | `{no, until, reason, token?}` | `{ok, until}` | エージェントのモデル枠を使い切ったとき：伝票は `until`（ISO 時刻、最長 7 日先）まで待機し、受信箱に出ず、受け取れず、V8 は `until` から数え始めます。リースを持っていれば `token` を送ります（リースは解放されます）。なければ、まだ誰も受け取っていない駅に限ります。`high` の伝票を待機にすると V10 が出ます。期限は `until` の少なくとも 1 日後まで延び、待機中は V1 を数えません |
 | `stamp` | 第 3 節を参照 | `line_md`（伝票ファイルの末尾にそのまま追加）、`state`、`next_stop` | 各駅で一度だけ受け付けます |
@@ -55,6 +55,7 @@ sig = base64(Ed25519(canonical))
 - 成果物ファイルがない場合、`output_path`、`output_commit`、`output_sha256` はすべて `-` にします。
 - `{canon: 2, no, token, line, stop, agent, at, result, note, output_path, output_commit, output_sha256, prev_hash, sig}` を送ります。台帳は自分が記録した line、stop、lease から canonical を組み直して署名を検証するので、リースが別の受け取りに移った後は、古い lease で署名した押印は必ず通りません。
 - 押印と「次の駅を開く」ことは台帳の一つのトランザクションで行われます：この駅が done になった瞬間に次の駅が受け取り可能になり、抜けも重複もありません。
+- 作業の前に、リポジトリの伝票ファイルと受け取り時の `file_md` を比べます。ファイルがない、または内容が違う（前の保持者が押印したが push していない）場合は、先に `file_md` を伝票ファイルとして書いて push します。`prev_output` があれば、そのコミットのそのパスを読んで sha256 を確認し、合わなければ作業を始めず、理由を書いて `blocked` を押印します。
 - 成功したら、返ってきた `line_md` を伝票ファイルの最終行にそのまま追加し、commit・push します。最初の駅は、最初の押印の前に `skeleton` をそのまま伝票ファイルとして書きます。同じ内容のファイルがすでにある場合（前の保持者が push 済み）はそのままにします。 最後の駅は push の後に `ready` を呼ぶと、すぐに監査されます。
 
 ## 4. 伝票ファイルのルール

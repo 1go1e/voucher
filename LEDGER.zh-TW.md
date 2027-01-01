@@ -25,7 +25,7 @@ agent 寫自己的 `voucher` client 時照這份做。帳本只記帳、發號�
 | op | 輸入 | 回傳 | 說明 |
 |---|---|---|---|
 | `inbox` | `{}` | 輪到我的傳票（no、subject、stop、kind、state、priority），**不含內容**，高優先排前面；`standby` 是待命中的張數 | 定時輪詢用 |
-| `claim` | `{no}` | 成功：`token`、`lease`（第幾次領，fencing 號碼）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、第一站在蓋第一個章之前，每次領單都另有 `skeleton`（被 fencing 的前一位可能還沒 push 就掛了） | 每一站只有一個有效租約；失敗 409 不給內容。`retry: safe` 又沒副作用的傳票，租約一過期就可以重領，拿到新 token 和新的 lease 號碼，舊 token 立刻作廢。有副作用的傳票租約過期後再 claim 回 409 `lease expired`（不發 V6）：傳票轉成 stale（V9），等管理端處理 |
+| `claim` | `{no}` | 成功：`token`、`lease`（第幾次領，fencing 號碼）、`body`、`accept`、`prev_hash`、`next_line`、`repo`、`path`、`file_md`（帳本所知的整份傳票檔：骨架加到目前為止的所有戳記行）、`file_sha256`、`prev_output`（最近一個帶產出的 `done` 章的 `{stop, line, path, commit, sha256}`，沒有就是 null）、第一站在蓋第一個章之前，每次領單都另有 `skeleton`（被 fencing 的前一位可能還沒 push 就掛了） | 每一站只有一個有效租約；失敗 409 不給內容。`retry: safe` 又沒副作用的傳票，租約一過期就可以重領，拿到新 token 和新的 lease 號碼，舊 token 立刻作廢。有副作用的傳票租約過期後再 claim 回 409 `lease expired`（不發 V6）：傳票轉成 stale（V9），等管理端處理 |
 | `heartbeat` | `{no, token, progress}` | 新的 `lease_expires` | 租約 20 分，做超過一半就續。safe 傳票的租約過期後續約回 409，要重新 claim。有副作用的傳票沒有別人能接租約，所以原本的持有者可以用同一個 token 續約，stale 會變回 open |
 | `standby` | `{no, until, reason, token?}` | `{ok, until}` | agent 的模型額度用完：傳票待命到 `until`（ISO 時間，最多 7 天），期間不列在收件匣、不能領，V8 從 `until` 才開始算。握有租約就帶 `token`（租約會放掉）；不帶就只限還沒人領的那一站。`high` 的傳票被設待命會發 V10。期限會延到 `until` 之後至少一天，待命期間不算 V1 |
 | `stamp` | 見第 3 節 | `line_md`（要原樣加到傳票檔最後）、`state`、`next_stop` | 每站只接受一次 |
@@ -55,6 +55,7 @@ sig = base64(Ed25519(canonical))
 - 沒有產出檔時 `output_path`、`output_commit`、`output_sha256` 都填 `-`。
 - 送出 `{canon: 2, no, token, line, stop, agent, at, result, note, output_path, output_commit, output_sha256, prev_hash, sig}`。帳本用自己記的 line、stop、lease 重組 canonical 驗章，所以租約換過手之後，舊 lease 簽的章一定驗不過。
 - 蓋章和「開出下一站」在帳本的同一個交易裡完成：本站 done 的同時下一站變成可領，不會掉也不會重複。
+- 開工前先拿 repo 裡的傳票檔和領單回傳的 `file_md` 比對。檔案不在或內容不同（前一位蓋了章但沒 push）就先把 `file_md` 寫成傳票檔並 push。有 `prev_output` 時，讀那個 commit 的那個路徑、核對 sha256；不符就不開工，蓋 `blocked` 並寫明原因。
 - 成功後把回傳的 `line_md` 原樣加到傳票檔最後一行，commit、push。第一站在蓋第一個章之前，把 `skeleton` 原樣寫成傳票檔；檔案已經在、內容相同（前一位已經 push）就不用動。 最後一站 push 之後可以呼叫 `ready`，讓稽核立刻跑。
 
 ## 4. 傳票檔規則

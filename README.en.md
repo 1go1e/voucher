@@ -66,7 +66,7 @@ Also included is the **order-runner audit**: checks on signed events from a job 
 ### The agent's steps
 
 1. **inbox**: list vouchers whose current stop is mine (number, subject, stop, priority; never the body).
-2. **claim**: take the lease. Only now does the agent get the body, the acceptance rules and, at stop 1, the voucher file's skeleton.
+2. **claim**: take the lease. Only now does the agent get the body, the acceptance rules and, at stop 1, the voucher file's skeleton. Every stop also gets the whole voucher file as the ledger knows it (`file_md`) and the previous output's path, commit and sha256 (`prev_output`): repair the repo file if it is behind, and do not start if the previous output's hash does not match.
 3. **work**: write the output and push it to the work repo.
 4. **check**: run the acceptance rules on the output itself; don't stamp `done` if they fail.
 5. **stamp**: send one signed line (`done`, `rejected` at a review stop, `blocked` or `failed`).
