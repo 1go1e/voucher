@@ -1,6 +1,6 @@
 import { listVouchers, registerAgent, setAgentEnabled, voidVoucher, voucherStatus } from './admin.js';
 import { usageReport } from './audit.js';
-import { LEDGER_NAME, json } from './core.js';
+import { LEDGER_NAME, json, reasonOf } from './core.js';
 import { adminReassign, deputyReview, setDeputy, setTemplate, touchAdmin } from './deputy.js';
 import { issueVoucher } from './issue.js';
 import { localIso } from './ledger-base.js';
@@ -43,7 +43,7 @@ export const MCP_TOOLS = [
 
 export async function mcpCall(env, email, name, args, now) {
   if (name === 'issue_voucher') return issueVoucher(env, `claude:${email}`, args, now);
-  if (name === 'voucher_status') return (await voucherStatus(env, String(args.no || ''))) || { error: 'not found' };
+  if (name === 'voucher_status') return (await voucherStatus(env, String(args.no || ''))) || { error: `voucher ${String(args.no || '')} not found`, reason: 'not_found' };
   if (name === 'list_vouchers') return listVouchers(env, args.state || null);
   if (name === 'void_voucher') return { voided: await voidVoucher(env, `claude:${email}`, String(args.no || ''), args.reason, now) };
   if (name === 'register_agent') return registerAgent(env, args, now);
@@ -74,7 +74,7 @@ export async function mcpHandle(req, env, email, now) {
     const fail = (code, message) => ({ jsonrpc: '2.0', id: m.id, error: { code, message } });
     if (m.method === 'initialize') {
       return reply({ protocolVersion: m.params?.protocolVersion || '2025-06-18', capabilities: { tools: {} },
-        serverInfo: { name: LEDGER_NAME, version: '2.6.0' },
+        serverInfo: { name: LEDGER_NAME, version: '2.6.1' },
         instructions: 'Voucher ledger: issue, inspect and void vouchers, register agent public keys. It only keeps records and never runs any work.' });
     }
     if (m.method === 'ping') return reply({});
@@ -85,7 +85,7 @@ export async function mcpHandle(req, env, email, now) {
         const out = await mcpCall(env, email, m.params?.name, m.params?.arguments || {}, now);
         return reply({ content: [{ type: 'text', text: JSON.stringify(out, null, 1) }] });
       } catch (e) {
-        return reply({ content: [{ type: 'text', text: `error: ${e.message}` }], isError: true });
+        return reply({ content: [{ type: 'text', text: JSON.stringify({ error: e.message, reason: reasonOf(e.message) }) }], isError: true });
       }
     }
     return fail(-32601, 'method not found');

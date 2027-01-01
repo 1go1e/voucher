@@ -81,6 +81,37 @@ export async function auditVoucher(env, v, now, gh = newGhRun()) {
   return { ok: problems.length === 0, problems, notes };
 }
 
+// Audit one returned (or failed) voucher and settle it: closed, audit_failed (maybe returned automatically), or
+// left as it is when GitHub could not be read. Used by the cron and by the last stop's `ready` call.
+export async function settleAudit(env, v, vm, now, gh = newGhRun()) {
+  const keys = [];
+  const ghPauseAlert = async (until) => raise(env, 'V5', null, null, `audits paused: GitHub rate limit until ${nowIso(until)}; they resume by themselves`, now);
+  const a = await auditVoucher(env, v, now, gh);
+  if (a.rateLimited) {
+    // nothing was decided: leave the voucher as it is and pause the rest
+    await env.DB.prepare('INSERT INTO ledger_seq (k, n) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET n=excluded.n').bind(GH_PAUSE_KEY, a.rateLimited).run();
+    await logEvent(env, vm, 'github-rate-limited', v.no, now, { until: nowIso(a.rateLimited) });
+    keys.push(await ghPauseAlert(a.rateLimited));
+    return { keys, state: v.state, pending: a.pending };
+  }
+  if (a.ok) {
+    await env.DB.prepare("UPDATE vouchers SET state='closed', closed_ms=?, audit=? WHERE no=?").bind(now, JSON.stringify({ ...a, at: nowIso(now) }), v.no).run();
+    await logEvent(env, vm, 'closed', v.no, now, { notes: a.notes });
+    if (v.notify) keys.push(await raise(env, 'V0', vm, v.no, `${v.no} "${v.subject}" closed, audit passed${a.notes.length ? '; ' + a.notes.join('; ') : ''}`, now));
+    return { keys, state: 'closed', notes: a.notes };
+  }
+  if (a.pending) {
+    await env.DB.prepare('UPDATE vouchers SET audit=? WHERE no=?').bind(JSON.stringify({ ...a, at: nowIso(now) }), v.no).run();
+    keys.push(await raise(env, 'V5', vm, v.no, `${v.no} waiting for audit: ${a.pending}`, now));
+    return { keys, state: v.state, pending: a.pending };
+  }
+  await env.DB.prepare("UPDATE vouchers SET state='audit_failed', audit=?, failed_ms=COALESCE(failed_ms, ?) WHERE no=?").bind(JSON.stringify({ ...a, at: nowIso(now) }), now, v.no).run();
+  const ret = await maybeAuditReturn(env, { ...v, failed_ms: v.failed_ms || now }, a, now);
+  if (ret.returned) keys.push(await raise(env, 'V11', vm, ret.new_no, `${v.no} "${v.subject}" failed audit again after ${Math.round((now - (v.failed_ms || now)) / MIN)} minutes; returned to stop ${ret.stop} as ${ret.new_no} (return ${ret.n} of ${MAX_AUDIT_RETURNS})`, now));
+  else keys.push(await raise(env, 'V4', vm, v.no, `${v.no} "${v.subject}" failed audit${ret.limit ? ' (automatic return limit reached)' : ''}: ${a.problems.slice(0, 3).join('; ')}`, now));
+  return { keys, state: ret.returned ? 'void' : 'audit_failed', problems: a.problems, replaced_by: ret.returned ? ret.new_no : undefined };
+}
+
 export async function ledgerCron(env, now = Date.now()) {
   const active = new Set();
   // V1: numbering is gap-free and every issued voucher comes back before its deadline
@@ -130,27 +161,8 @@ export async function ledgerCron(env, now = Date.now()) {
     }
     if (v.state === 'blocked' || v.state === 'failed') active.add(`V7:${vm || '-'}:${v.no}`);
     if (auditNow.has(v.no) && !gh.rateLimited) {
-      const a = await auditVoucher(env, v, now, gh);
-      if (a.rateLimited) {
-        // nothing was decided: leave the voucher as it is and pause the rest
-        await env.DB.prepare('INSERT INTO ledger_seq (k, n) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET n=excluded.n').bind(GH_PAUSE_KEY, a.rateLimited).run();
-        await logEvent(env, vm, 'github-rate-limited', v.no, now, { until: nowIso(a.rateLimited) });
-        active.add(await ghPauseAlert(a.rateLimited));
-        continue;
-      }
-      if (a.ok) {
-        await env.DB.prepare("UPDATE vouchers SET state='closed', closed_ms=?, audit=? WHERE no=?").bind(now, JSON.stringify({ ...a, at: nowIso(now) }), v.no).run();
-        await logEvent(env, vm, 'closed', v.no, now, { notes: a.notes });
-        if (v.notify) active.add(await raise(env, 'V0', vm, v.no, `${v.no} "${v.subject}" closed, audit passed${a.notes.length ? '; ' + a.notes.join('; ') : ''}`, now));
-      } else if (a.pending) {
-        await env.DB.prepare('UPDATE vouchers SET audit=? WHERE no=?').bind(JSON.stringify({ ...a, at: nowIso(now) }), v.no).run();
-        active.add(await raise(env, 'V5', vm, v.no, `${v.no} waiting for audit: ${a.pending}`, now));
-      } else {
-        await env.DB.prepare("UPDATE vouchers SET state='audit_failed', audit=?, failed_ms=COALESCE(failed_ms, ?) WHERE no=?").bind(JSON.stringify({ ...a, at: nowIso(now) }), now, v.no).run();
-        const ret = await maybeAuditReturn(env, { ...v, failed_ms: v.failed_ms || now }, a, now);
-        if (ret.returned) active.add(await raise(env, 'V11', vm, ret.new_no, `${v.no} "${v.subject}" failed audit again after ${Math.round((now - (v.failed_ms || now)) / MIN)} minutes; returned to stop ${ret.stop} as ${ret.new_no} (return ${ret.n} of ${MAX_AUDIT_RETURNS})`, now));
-        else active.add(await raise(env, 'V4', vm, v.no, `${v.no} "${v.subject}" failed audit${ret.limit ? ' (automatic return limit reached)' : ''}: ${a.problems.slice(0, 3).join('; ')}`, now));
-      }
+      const out = await settleAudit(env, v, vm, now, gh);
+      out.keys.forEach((k) => active.add(k));
     } else if (v.state === 'audit_failed') {
       active.add(`V4:${vm || '-'}:${v.no}`);
     } else if (v.state === 'returned') {
@@ -213,4 +225,31 @@ export async function usageReport(env, input, now) {
   const list = Object.values(rows).map((r) => ({ ...r, avg_seconds: r.stamps ? Math.round(r.seconds / r.stamps) : 0 }))
     .sort((x, y) => y.input_tokens + y.output_tokens - (x.input_tokens + x.output_tokens) || y.seconds - x.seconds);
   return { since: localIso(since), by, rows: list, note: 'self-reported by agents; stamps without usage are not counted' };
+}
+
+// `ready`: the last stop's agent has pushed the voucher file with its final line, so the voucher can be audited
+// now instead of at the next cron run (which stays as the fallback). At most once a minute per voucher, and not
+// while GitHub audits are paused.
+export const READY_MIN_GAP_MS = 60 * 1000;
+export async function agentReady(env, agent, input, now) {
+  const no = String(input.no || '');
+  const v = await env.DB.prepare('SELECT * FROM vouchers WHERE no=?').bind(no).first();
+  if (!v) return [404, { error: 'no such voucher' }];
+  const route = JSON.parse(v.route);
+  if (route[route.length - 1].agent !== agent.id) return [403, { error: 'only the last stop\'s agent can mark a voucher ready' }];
+  if (v.state !== 'returned') return [409, { error: `voucher ${v.state}; ready is for a returned voucher`, state: v.state }];
+  let last = 0;
+  try { last = v.audit ? Date.parse(JSON.parse(v.audit).at) || 0 : 0; } catch { last = 0; }
+  if (now - last < READY_MIN_GAP_MS) return [429, { error: 'audited less than a minute ago; try again shortly', retry_after_s: Math.ceil((READY_MIN_GAP_MS - (now - last)) / 1000) }];
+  const gh = newGhRun();
+  const pause = await env.DB.prepare('SELECT n FROM ledger_seq WHERE k=?').bind(GH_PAUSE_KEY).first();
+  if (pause && pause.n > now) return [202, { state: v.state, pending: `github rate limited until ${nowIso(pause.n)}; the cron will audit it` }];
+  const out = await settleAudit(env, v, agent.vm, now, gh);
+  await logEvent(env, agent.vm, 'ready', no, now, { agent: agent.id, state: out.state });
+  const body = { state: out.state };
+  if (out.pending) body.pending = out.pending;
+  if (out.problems) body.problems = out.problems;
+  if (out.replaced_by) body.replaced_by = out.replaced_by;
+  if (out.notes && out.notes.length) body.notes = out.notes;
+  return [out.pending ? 202 : 200, body];
 }

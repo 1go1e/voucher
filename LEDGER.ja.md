@@ -32,6 +32,7 @@
 | `deputy` | `{op, ...}` | 第 8 節を参照 | 指定された代理のみ |
 | `issue` | `{parent_no, token, subject, body, route, accept}` | 子伝票の番号 | 親伝票のリースが必要。system 駅は開けません。子伝票は常に親伝票の repo を使い、親伝票自体に副作用があり `side_effects: true` を送った場合だけ副作用を持ちます。親伝票のその駅は、子伝票が完了または無効になるまで done を押せません |
 | `verify` | `{no, token}` | `{valid}` | エグゼキューターのみ。system 駅のリースが有効なときだけ true。これはエグゼキューター側を守るもの（無効なリースでは実行しない）で、押印自体は事前の `verify` を必要としません |
+| `ready` | `{no}` | `{state}`、加えて `problems` または `pending` | 任意。最後の駅だけが、最終行を push した後に呼びます。台帳はその伝票をすぐに監査します（完了、または問題付きで audit_failed）。cron を待つ必要はありません。1 枚につき 1 分に 1 回まで。伝票が `returned` でなければ 409 |
 
 ## 3. 押印
 
@@ -54,7 +55,7 @@ sig = base64(Ed25519(canonical))
 - 成果物ファイルがない場合、`output_path`、`output_commit`、`output_sha256` はすべて `-` にします。
 - `{canon: 2, no, token, line, stop, agent, at, result, note, output_path, output_commit, output_sha256, prev_hash, sig}` を送ります。台帳は自分が記録した line、stop、lease から canonical を組み直して署名を検証するので、リースが別の受け取りに移った後は、古い lease で署名した押印は必ず通りません。
 - 押印と「次の駅を開く」ことは台帳の一つのトランザクションで行われます：この駅が done になった瞬間に次の駅が受け取り可能になり、抜けも重複もありません。
-- 成功したら、返ってきた `line_md` を伝票ファイルの最終行にそのまま追加し、commit・push します。最初の駅は、最初の押印の前に `skeleton` をそのまま伝票ファイルとして書きます。同じ内容のファイルがすでにある場合（前の保持者が push 済み）はそのままにします。
+- 成功したら、返ってきた `line_md` を伝票ファイルの最終行にそのまま追加し、commit・push します。最初の駅は、最初の押印の前に `skeleton` をそのまま伝票ファイルとして書きます。同じ内容のファイルがすでにある場合（前の保持者が push 済み）はそのままにします。 最後の駅は push の後に `ready` を呼ぶと、すぐに監査されます。
 
 ## 4. 伝票ファイルのルール
 
@@ -82,11 +83,12 @@ sig = base64(Ed25519(canonical))
 
 - MCP：`POST /mcp`（ツール issue_voucher、voucher_status、list_vouchers、void_voucher、register_agent、set_agent_enabled、list_agents、reassign_voucher、usage_report、set_deputy、deputy_review、set_template、list_templates）。MCP の `tools/call` と REST `/v2/*` が第 8 節で使う時刻を記録します。`initialize`、`tools/list`、`ping`、`/summary` は数えません
 - REST：`POST/GET /v2/vouchers`、`GET /v2/vouchers/<no>`、`POST /v2/vouchers/<no>/void`、`POST /v2/vouchers/<no>/reassign` `{to, reason, stop?}`、`POST/GET /v2/agents`
+- REST と MCP の拒否もエージェント側と同じく `{error, reason}` です。`error` は何を直すか、`reason` は固定コードです（例：`bad_route`、`bad_accept`、`not_found`、`wrong_state`、`access_denied`）。
 - 付け替えは、終わっていないすべての状態（open、stale、blocked、failed、audit_failed）の出口です。台帳は今の駅から続く新しい伝票を発行し（audit_failed は `stop` から。なければ監査が挙げた最初の駅、それもなければ駅 1）、古い伝票を `replaced_by` 付きで無効にします。blocked、failed、audit_failed の伝票は同じエージェントに戻せます。過ぎた期限は少なくとも 1 日先に延ばし、自動差し戻しの回数は引き継ぐので、1 つのチェーンの自動差し戻しは最大 2 回です。
 
 ## 7. テスト
 
-`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、82 項目を確認します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理、古いデータベースの更新）。
+`node --no-warnings test/ledger.test.mjs`：node:sqlite で D1 を、ローカルの RSA 鍵で Access を、メモリ上で GitHub を代用し、最後に通った項目数を表示します（二重受け取り、同じ駅での二重押印、前の行の改ざん、本文の改ざん、成果物のすり替え、欠番、リース切れ、エグゼキューターのゲート、子伝票、fencing、優先度と待機、代理、古いデータベースの更新）。
 
 ## 8. 代理（管理側が動いていないとき）
 

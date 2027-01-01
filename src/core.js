@@ -1,5 +1,5 @@
 // voucher — a Cloudflare Worker + D1 ledger for agents on your own hosts.
-// Voucher ledger: /v2/agent/* (agents, Ed25519), /v2/* and /mcp (admin, Cloudflare Access), audit V1–V10,
+// Voucher ledger: /v2/agent/* (agents, Ed25519), /v2/* and /mcp (admin, Cloudflare Access), audit V1–V12,
 //     and a deputy agent that may do a few fixed things while the admin side is quiet.
 // Order-runner audit: hosts POST signed events to /ingest (Ed25519; only public keys live here, no shared
 //     secret); cron applies rules R1–R5 and stores alerts, which are handed back to the host on its next ingest.
@@ -58,3 +58,27 @@ export async function verifyVm(env, vm, ts, sigB64, body) {
     return await crypto.subtle.verify({ name: 'Ed25519' }, key, b64ToBytes(sigB64), msg);
   } catch { return false; }
 }
+
+// A reason code for an admin-side refusal, so the admin side (REST or MCP) gets the same kind of answer as an
+// agent: { error, reason }. The message says what to fix; the reason is stable for scripts.
+const REASONS = [
+  // agent side
+  [/^lease not held/, 'lease_not_held'], [/^lease expired/, 'lease_expired'], [/^already claimed/, 'already_claimed'],
+  [/^not yours or not open/, 'not_your_turn'], [/^on standby/, 'on_standby'], [/^prev_hash/, 'prev_hash_mismatch'],
+  [/^child vouchers still open/, 'children_open'], [/^concurrent stamp|^voucher changed/, 'conflict'], [/^stamp must use canon/, 'bad_canon'],
+  [/^at must be/, 'bad_at'], [/^bad result|^only a review stop/, 'bad_result'], [/output/, 'bad_output'], [/^usage/, 'bad_usage'],
+  [/^executors|^agents only|^agents may not|^agent may not hold|^must hold the parent/, 'not_allowed'],
+  [/^not the deputy|^deputy mode is not active|^the deputy may not|reassigned by the deputy|^deputy limit/, 'deputy_refused'],
+  [/^no open .* alert|alert for .* is not 30 minutes|^no such open alert/, 'deputy_refused'], [/^op must be/, 'bad_op'],
+  [/^until must be|^standby is limited|^not on standby/, 'bad_standby'], [/^no such (voucher|template)/, 'not_found'], [/ready is for|^only the last stop/, 'not_ready'], [/^audited less than a minute/, 'too_soon'],
+  [/printable ASCII/, 'bad_field'],
+  // admin side
+  [/^route/, 'bad_route'], [/^(accept|min_bytes|contains|min_count)/, 'bad_accept'], [/^(subject|body)/, 'bad_body'],
+  [/^id\b/, 'bad_agent_id'], [/^pubkey/, 'bad_pubkey'], [/^bad voucher no/, 'bad_voucher_no'], [/^reason required/, 'reason_required'],
+  [/^voucher .*can be reassigned|^voucher not open|^voucher (closed|void|returned)/, 'wrong_state'], [/is not an enabled agent/, 'bad_target'],
+  [/^already assigned/, 'same_agent'], [/^stop can be given/, 'bad_stop'], [/^deputy must/, 'bad_deputy'], [/^hold_until/, 'bad_time'],
+  [/^templates? /, 'bad_template'], [/^unknown tool/, 'unknown_tool'], [/not found/, 'not_found'], [/changed while/, 'conflict'],
+  [/not initialised|could not reserve/, 'ledger_busy'],
+];
+export const reasonOf = (message) => (REASONS.find(([re]) => re.test(String(message))) || [null, 'invalid_input'])[1];
+export const refusal = (message, status = 400) => json({ error: String(message), reason: reasonOf(message) }, status);
